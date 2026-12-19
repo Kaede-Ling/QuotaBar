@@ -1,0 +1,228 @@
+import Foundation
+import SwiftUI
+
+@main @MainActor enum Verify {
+    static var checks = 0
+    static func check(_ condition: Bool, _ reason: String) {
+        guard condition else { fatalError(reason) }
+        checks += 1
+    }
+
+    static func main() throws {
+        let now = try Date("2026-12-19T11:45:00Z", strategy:.iso8601)
+        let end = now.addingTimeInterval(302400)
+        let week: Object = ["usedPercent":77,"windowDurationMins":10080,"resetsAt":end.timeIntervalSince1970]
+        let session: Object = ["usedPercent":32,"windowDurationMins":300]
+        let raw: Object = ["primary":week,"secondary":NSNull(),"planType":"prolite"]
+        let first = Parse.codex(account:["email":"one@example.invalid"],limits:["rateLimits":raw,"rateLimitsByLimitId":["codex":raw]])
+        check(first.plan=="Pro Lite","plan naming")
+        check(first.windows.count == 1 && first.summary?.period == "每周","weekly primary and no duplicates")
+        check(first.summary?.value(.used) == "77%","left to right value")
+        check(first.summary?.value(.remaining) == "23%" && first.summary?.percent(.remaining) == 23,"remaining percentage and bar")
+        check(Window(minutes:60,used:0)?.value(.remaining) == "100%" && Window(minutes:60,used:100)?.value(.remaining) == "0%","remaining limits")
+        check(Window(minutes:60,used:0.12)?.value(.remaining) == ">99%" && Window(minutes:60,used:99.6)?.value(.remaining) == "<1%","remaining near limits")
+        check(Window(minutes:60,used:34.5)?.value(.remaining) == "65%","rounded values add to one hundred")
+        check(first.summary?.elapsed(at:now) == 0.5, "time center")
+        check(first.summary?.elapsed(at:end) == nil && first.summary?.countdown(at:end) == "等待更新","crossing reset")
+        check(first.summary?.countdown(at:now) == "3 天 12 小时后重置","calendar units")
+        let data: Object = ["primary":session,"secondary":week]
+        let both = Parse.codex(account:["planType":"plus","email":"two@example.invalid"],limits:["rateLimits":data])
+        check(both.plan == "Plus" && both.windows.map(\.minutes) == [300,10080],"plus with two periods")
+        check(both.summary?.used == 77,"weekly menu priority")
+        check(both.windows[0].elapsed(at:now) == nil && both.windows[0].countdown(at:now) == nil,"no reset")
+        let more = Parse.codex(account:["planType":"plus"],limits:["rateLimits":raw,
+            "rateLimitsByLimitId":["codex":data, "spark":["limitName":"Spark","primary":["usedPercent":55,"windowDurationMins":90]]]])
+        check(more.windows.map(\.group) == ["","","Spark"],"provider-specific groups")
+        check(more.windows.last?.period == "90 分钟","nonstandard period")
+        let fresh = Parse.codex(account:["planType":"Business X"],limits:["rateLimits":["primary":["usedPercent":0,"resetsAt":end.timeIntervalSince1970]]])
+        check(fresh.plan == "Business X" && fresh.windows.first?.elapsed(at:now) == nil,"new plan and unspecified period")
+        check(fresh.windows.first?.countdown(at:now) != nil, "known reset independent of duration")
+        check(Parse.codex(account:[:],limits:[:]).issue == .badData,"empty data must not mean zero")
+        check(planName("unknown") == nil && planName("pro_lite") == "Pro Lite","optional plan")
+        check(planName("max") == "Max" && planName("ultra") == "Ultra","Claude naming")
+        check(Window(minutes:60,used:101) == nil && Window(minutes:60,used:-1) == nil, "out of range")
+        check(Window(minutes:60,used:0.12)?.value(.used) == "<1%" && Window(minutes:60,used:99.6)?.value(.used) == ">99%","near limits")
+        let status = """
+        Current session: 0% used
+        Current week (all models): 99% used · resets Dec 19 at 9am (America/Chicago)
+        Current week (Sonnet only): 51% used
+          94%  Some unrelated statistic
+        """
+        let c = Parse.claude(auth:["subscriptionType":"max"],usage:status,now:now)
+        check(c.windows.count == 3 && c.plan == "Max","Claude variants")
+        check(c.windows.last?.group == "Sonnet only", "specific cap")
+        check(c.windows[0].reset == nil && c.windows[1].reset?.timeIntervalSince(now) == 11700,"English month in Chinese locale")
+        check(c.windows[1].countdown(at:now) == "3 小时 15 分钟后重置","Claude time zone")
+        let dec = try Date("2026-12-31T23:55:00Z",strategy:.iso8601)
+        check(Parse.claudeReset("Jan 1 at 12:05am (UTC)",now:dec,minutes:10080)?.timeIntervalSince(dec) == 600,"year boundary")
+        check(Parse.claudeReset("12:15am (UTC)",now:dec,minutes:300)?.timeIntervalSince(dec) == 1200,"midnight")
+        check(Parse.claudeReset("9am (UTC)",now:dec,minutes:300) == nil,"no fake countdown")
+        let ag = try Parse.antigravity(Data(#"{"plan_tier":"Google AI Pro","quota":{"gemini-weekly":{"remaining_fraction":0.5,"reset_time":"2026-12-20T07:00:00Z"},"3p-5h":{"remaining_fraction":1},"other-daily":{"remaining_amount":16},"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-19T14:44:20.031Z"},"hidden":{"disabled":true,"remaining_fraction":1}}}"#.utf8))
+        check(ag.plan == "Google AI Pro" && ag.windows.count == 4,"Antigravity groups")
+        check(ag.windows[0].value(.used) == "25%" && ag.windows[1].value(.used) == "50%", "remaining to used")
+        check(ag.windows[0].reset != nil && ag.windows[1].reset != nil,"ISO time variants")
+        check(ag.windows[2].group == "Claude / GPT" && ag.windows[2].reset == nil,"no invented timestamp")
+        check(ag.windows[3].value(.used) == "16 次" && ag.windows[3].used == nil,"counts without denominators")
+        check(ag.windows[3].value(.remaining) == "16 次" && ag.windows[3].percent(.remaining) == nil,"counts stay available")
+        let free = try Parse.antigravity(Data(#"{"quota":{"gemini-weekly":{"remaining_fraction":0.1}}}"#.utf8))
+        check(free.plan == nil && free.windows.count == 1,"avoid guessing a plan")
+        let m = Monitor()
+        m.accounts = [0,1,2]
+        m.accept(.init(.codex),first)
+        m.accept(.init(.codex,1),both)
+        m.accept(.init(.codex,2),fresh)
+        check(m.slots.map { m.readings[$0]?.plan } == ["Pro Lite","Plus","Business X"], "mixed accounts")
+        m.accept(.init(.codex,2),first)
+        check(m.duplicate(.init(.codex,2)) && m.visibleWindows(.init(.codex,2)).isEmpty, "duplicate account")
+        m.accept(.init(.codex),both)
+        check(m.readings[.init(.codex)]?.plan == "Plus" && m.visibleWindows(.init(.codex)).count == 2, "plan change")
+        m.accept(.init(.codex),.failed(.signedOut))
+        check(m.readings[.init(.codex)]?.plan == nil && m.visibleWindows(.init(.codex)).isEmpty, "no stale identity")
+        check(Clients.home(0) == nil && Clients.home(1) != Clients.home(2), "isolated homes")
+        let settings = UserDefaults(suiteName:"QuotaBar.Test." + UUID().uuidString)!
+        check(Clients.configured(settings) == [0], "unfinished login omitted")
+        settings.setVolatileDomain(["connectedAccounts":[1,2,3,1]],forName:UserDefaults.argumentDomain)
+        check(Clients.configured(settings) == [0,1,2], "exactly three slots")
+        let menuDomain = "QuotaBar.MenuCheck." + UUID().uuidString
+        let isolated = UserDefaults(suiteName:menuDomain)!
+        defer { isolated.removePersistentDomain(forName:menuDomain) }
+        let main = Monitor.Slot(.codex), other = Monitor.Slot(.codex,1)
+        let names = Monitor(defaults:isolated)
+        names.accounts = [0,1]
+        names.accept(main,first)
+        names.accept(other,both)
+        check(first.email == "one@example.invalid" && both.email == "two@example.invalid","account emails stay distinct")
+        names.rename(main,to:"  个人  ")
+        names.rename(other,to:"工作")
+        check(names.nickname(main) == "个人" && names.nickname(other) == "工作","different account names")
+        check(names.menuRows.first?.title == "Codex · 个人" && names.entries[1].source == "Codex 工作","names in settings and status bar")
+        check(names.menuDetails(names.entries).joined().contains("工作") && !names.menuDetails(names.entries).joined().contains("@"),"email stays out of menu tooltips")
+        let storedNames = isolated.dictionary(forKey:"codexNicknames") ?? [:]
+        check(storedNames.count == 2 && !storedNames.keys.contains(where: { $0.contains("@") }),"preferences do not store email keys")
+        let relaunched = Monitor(defaults:isolated)
+        relaunched.accept(other,first)
+        check(relaunched.nickname(other) == "个人","nickname follows account across slots and launches")
+        relaunched.editingAccount = other
+        relaunched.accept(other,both)
+        check(relaunched.editingAccount == nil && relaunched.nickname(other) == "工作","switching accounts cancels pending edits")
+        relaunched.accept(other,Parse.codex(account:["email":"two@example.invalid","workspaceName":"Studio"],limits:[:]))
+        check(relaunched.nickname(other) == nil,"different workspaces do not share a nickname")
+        relaunched.accept(other,Parse.codex(account:["email":" TWO@example.invalid "],limits:[:]))
+        check(relaunched.nickname(other) == "工作","missing limits preserve the verified account")
+        relaunched.accept(other,.failed(.signedOut))
+        check(relaunched.nickname(other) == nil && relaunched.readings[other]?.email == nil,"logout clears the visible identity")
+        names.rename(main,to:"  ")
+        names.rename(other,to:"")
+        check(names.nickname(main) == nil && names.nickname(other) == nil,"clear name to restore defaults")
+        let saved = Data(#"{"style":"number","showUsed":false,"showNames":false,"forecast":true,"showTimer":false,"selected":{"claude.0":[]}}"#.utf8)
+        isolated.set(saved,forKey:"menuPreferences")
+        let migrated = MenuPreferences.load(isolated)
+        check(migrated == MenuPreferences(style:.number,showLabel:false,forecast:true,selected:["claude.0":[]]),"keep preferences from before quota mode")
+        MenuPreferences().save(isolated)
+        let bar = Monitor(defaults:isolated)
+        bar.accounts = [0,1,2]
+        bar.accept(.init(.codex),first)
+        bar.accept(.init(.codex,1),both)
+        bar.accept(.init(.codex,2),fresh)
+        bar.accept(.init(.claude),c)
+        bar.accept(.init(.agy),ag)
+        check(bar.entries.map { $0.window?.used } == [77,77,0], "original menu defaults")
+        check(bar.menuRows.count == 7, "per account, provider and quota group")
+        let pinWeek = MenuPreferences.Pin(first.summary!)
+        let pinSession = MenuPreferences.Pin(both.windows[0])
+        bar.togglePin(pinWeek,for:.init(.codex,1))
+        bar.togglePin(pinSession,for:.init(.codex,1))
+        bar.togglePin(pinSession,for:.init(.claude))
+        bar.togglePin(.init(ag.windows[1]),for:.init(.agy))
+        check(bar.entries.map { $0.window?.used } == [77,32,0,0,50], "cross-provider selection")
+        bar.selected = .agy
+        check(bar.entries.first?.period == "每周", "dashboard does not affect pins")
+        bar.accept(.init(.claude),.failed(.timeout))
+        check(bar.entries[3].window == nil, "unavailable entry does not report 0%")
+        bar.accept(.init(.claude),c)
+        check(bar.entries[3].window?.minutes == 300, "pin survives query interruption")
+        bar.accept(.init(.codex,1),.init(plan:"Plus",windows:[first.summary!]))
+        check(bar.entries[1].window == nil, "do not relabel a weekly quota as five hours")
+        check(bar.choices(for:.init(.codex,1)).contains(pinSession),"allow removal of unavailable pin")
+        bar.accept(.init(.codex,1),both)
+        bar.preferences.showNames = true
+        bar.preferences.showTimer = true
+        bar.preferences.showLabel = false
+        bar.preferences.style = .ring
+        check(Monitor(defaults:isolated).preferences == bar.preferences, "preferences survive restart")
+        let priorMenu = bar.preferences
+        let initial = bar.appearance
+        isolated.set(Data(#"{"transparency":44,"blur":29}"#.utf8),forKey:"panelAppearance")
+        check(PanelAppearance.load(isolated).strength == 29,"recover the blur setting from separate sliders")
+        isolated.set(48.0,forKey:"panelAppearance")
+        check(PanelAppearance.load(isolated).strength == 48,"keep the existing slider position")
+        let levels = (0...100).map { PanelAppearance(strength:Double($0)) }
+        check(initial.strength == 65,"default background blur")
+        check(zip(levels,levels.dropFirst()).allSatisfy { $0.blurAmount < $1.blurAmount },"every slider step increases the material blend")
+        check(levels[50].blurAmount > 0.5 && levels[50].blurAmount < 1,"soften fine text by the midpoint")
+        bar.appearance.strength = 0
+        check(bar.appearance.blurAmount == 0,"zero leaves native clear glass alone")
+        bar.appearance.strength = 100
+        check(bar.appearance.blurAmount == 1,"maximum applies the full blur material")
+        check(Monitor(defaults:isolated).appearance == bar.appearance,"appearance survives relaunch")
+        bar.appearance = .init()
+        check(PanelAppearance.load(isolated) == initial && MenuPreferences.load(isolated) == priorMenu,"appearance reset leaves pins intact")
+        check(bar.entries[0].timer(at:now) == "3d12h" && bar.entries[1].timer(at:now) == nil, "reset and unknown reset")
+        let entries = bar.entries
+        check(entries[0].detail(at:now,mode:.used).contains("主账号") && entries.last!.detail(at:now,mode:.used).contains("Gemini"),"full menu tooltip")
+        let num = MenuArtwork.image([entries[1]],.init(style:.number),at:now)
+        let ring = MenuArtwork.image([entries[1]],.init(style:.ring),at:now)
+        let combined = MenuArtwork.image([entries[1]],.init(),at:now)
+        check(ring.size.width < num.size.width && num.size.width < combined.size.width, "three menu styles")
+        check(MenuArtwork.image([],bar.preferences,at:now).size.width > 0,"empty selection retains control")
+        check(MenuArtwork.image(entries+entries,bar.preferences,at:now).size.width <= 322,"overflow stays bounded")
+        check(MenuArtwork.image([entries[0]],.init(showLabel:false),at:now).size.width < combined.size.width, "optional used label")
+        let duo = Monitor(defaults:isolated)
+        duo.accounts = [0]
+        duo.accept(.init(.codex),first)
+        duo.accept(.init(.claude),c)
+        duo.preferences = MenuPreferences(showNames:true,showTimer:true)
+        duo.togglePin(pinWeek,for:.init(.claude))
+        let pair = MenuArtwork.image(duo.entries,duo.preferences,at:now)
+        let lead = MenuArtwork.image([duo.entries[0]],duo.preferences,at:now)
+        check(pair.size.width > lead.size.width + 90 && pair.size.width <= 322,"keep both named weekly readings with timers")
+        check(duo.entries.last?.timer(at:now) == "3h15m", "compact short reset")
+        func labels(_ layout:MenuArtwork.Layout) -> [String] {
+            layout.parts.compactMap { part,_ in
+                if case let .text(text,false,_,_) = part { return text }
+                return nil
+            }
+        }
+        let forecast = MenuForecast(text:"Codex 重置预计 12:00 起",brief:"预告 12:00")
+        duo.preferences = .init()
+        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now)) == ["已用"],"single reading keeps minimal label")
+        duo.preferences.mode = .remaining
+        let left = MenuArtwork.layout(duo.entries,duo.preferences,at:now)
+        check(labels(left) == ["剩余"] && left.parts.contains { if case .ring(23) = $0.0 { return true }; return false } &&
+              left.parts.contains { if case .text("23%",true,_,_) = $0.0 { return true }; return false },"remaining label, ring and number agree")
+        check(duo.menuDetails(duo.entries).first?.contains("剩余 23%") == true && Monitor(defaults:isolated).preferences.mode == .remaining,"menu tooltip and saved quota mode")
+        duo.preferences.mode = .used
+        check(labels(MenuArtwork.layout(duo.entries,.init(showNames:true),at:now)).contains("Codex·周"),"optional single label")
+        duo.togglePin(pinSession,for:.init(.claude))
+        duo.togglePin(pinWeek,for:.init(.claude))
+        for style in MenuPreferences.Style.allCases {
+            let layout = MenuArtwork.layout(duo.entries,.init(style:style),at:now,forecast:forecast)
+            check(layout.width <= 322 && layout.visibleCount == 3,"keep three labeled readings with forecast in \(style)")
+            check(labels(layout).suffix(3) == ["Codex 周","Claude 5h","周"],"distinguish sources and both Claude periods in \(style)")
+        }
+        duo.accept(.init(.claude),.failed(.timeout))
+        check(duo.menuDetails(duo.entries).last?.contains("未读到额度") == true && duo.entries.last?.window == nil,"missing usage never implies remaining quota")
+        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)).contains("Claude 5h"),"missing readings retain their labels")
+        duo.preferences = .init()
+        duo.accounts = [0,1,2]
+        for i in 0...2 { duo.accept(.init(.codex,i),Reading(plan:"Pro",windows:[Window(minutes:Window.week,used:Double(73+i))!])) }
+        let accounts = MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)
+        check(labels(accounts).suffix(3) == ["Codex 周 #1","#2","#3"] && accounts.width <= 322,"three Codex accounts retain distinct numbers")
+        bar.preferences = .init()
+        check(MenuPreferences.load(isolated) == MenuPreferences() && bar.entries.count == 3, "restore defaults")
+        bar.accept(.init(.codex,1),first)
+        check(bar.entries.count == 2,"duplicate excluded")
+        try checkResets()
+        print("\(checks) checks passed")
+    }
+}
