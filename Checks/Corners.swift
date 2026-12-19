@@ -12,7 +12,7 @@ import ScreenCaptureKit
                 let domain = "QuotaBar.Optics." + UUID().uuidString
                 let prefs = UserDefaults(suiteName:domain)!
                 let model = Monitor(defaults:prefs)
-                model.accounts = [0]
+                model.accounts[.codex] = [0]
                 model.accept(.init(.codex),Reading(plan:"Pro Lite",windows:[
                     Window(minutes:10080,used:76,reset:Date().addingTimeInterval(400000))!
                 ]))
@@ -44,6 +44,7 @@ import ScreenCaptureKit
                 if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency &&
                    !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
                     try await verifyGlass(popup,model:model)
+                    try await verifyAccounts(popup,model:model)
                 }
                 popup.orderOut(nil)
                 prefs.removePersistentDomain(forName:domain)
@@ -83,57 +84,44 @@ import ScreenCaptureKit
         config.showsCursor = false
         for dark in [false,true] {
             popup.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
-            var last:CGFloat = .infinity
-            var clearSharpness:CGFloat = 0
-            for strength:Double in [0,25,48,75,100] {
-                model.appearance.strength = strength
-                try await Task.sleep(for:.milliseconds(380))
-                let shot = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
-                let image = NSBitmapImageRep(cgImage:shot)
-                // Compare the edge with the two flat regions. A uniform tint
-                // reduces both contrasts equally and would fail this test.
-                func contrast(_ distance:Int) throws -> CGFloat {
-                    let center = image.pixelsWide/2
-                    guard let left = image.colorAt(x:center-distance,y:130),
-                          let right = image.colorAt(x:center+distance,y:130) else { throw ReadIssue.badData }
-                    return left.redComponent - right.redComponent
-                }
-                let edge = try contrast(24)
-                let colors = try contrast(180)
-                guard colors > 0.1, edge < last else { throw ReadIssue.badData }
-                last = edge
-                let sharpness = edge / colors
-                print(dark ? "dark" : "light","blur",strength,"edge",edge,"relative sharpness",sharpness)
-                if strength == 100 {
-                    guard sharpness < clearSharpness * 0.8 else { throw ReadIssue.badData }
-                    try await verify(popup,origin:origin,name:dark ? "blur-dark" : "blur-light")
-                }
-                if strength == 0 {
-                    clearSharpness = sharpness
-                    // Compare the same backdrop against a bare AppKit surface. The
-                    // material itself changes both color and the boundary between patches.
-                    let host = popup.contentView!
-                    let root = NSView(frame:host.frame)
-                    let reference = NSGlassEffectView(frame:popup.convertFromScreen(NSRect(origin:origin,size:popup.glassSize)))
-                    reference.style = .clear
-                    reference.cornerRadius = PanelView.cornerRadius
-                    root.addSubview(reference)
-                    popup.contentView = root
-                    try await Task.sleep(for:.milliseconds(380))
-                    let baseline = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
-                    popup.contentView = host
-                    let original = NSBitmapImageRep(cgImage:baseline)
-                    var difference:CGFloat = 0
-                    for x in (image.pixelsWide/4)...(3*image.pixelsWide/4) {
-                        guard let a = image.colorAt(x:x,y:130),let b = original.colorAt(x:x,y:130) else { throw ReadIssue.badData }
-                        difference = max(difference,abs(a.redComponent-b.redComponent),
-                                         abs(a.greenComponent-b.greenComponent),abs(a.blueComponent-b.blueComponent))
-                    }
-                    print("native glass max channel difference",difference)
-                    guard difference <= 3.0/255 else { throw ReadIssue.badData }
-                    try await verify(popup,origin:origin,name:dark ? "clear-dark" : "clear-light")
-                }
+            try await Task.sleep(for:.milliseconds(380))
+            let shot = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+            let image = NSBitmapImageRep(cgImage:shot)
+            let center = image.pixelsWide/2
+            guard let left = image.colorAt(x:center-180,y:130),
+                  let right = image.colorAt(x:center+180,y:130) else { throw ReadIssue.badData }
+            let contrast = left.redComponent - right.redComponent
+            print(dark ? "dark" : "light","fixed glass backdrop contrast",contrast)
+            guard contrast > 0.025 else { throw ReadIssue.badData }
+        }
+    }
+    // A nested list can reserve the right height but leave quota rows blank.
+    // Count the blue bars in a vertical slice clear of text and time markers.
+    static func verifyAccounts(_ popup:Popup,model:Monitor) async throws {
+        popup.orderOut(nil)
+        model.showingSettings = false
+        popup.appearance = NSAppearance(named:.aqua)
+        let now = Date()
+        for service:Provider in [.codex,.claude] {
+            model.selected = service
+            model.accounts[service] = Array(0..<(service == .codex ? 3 : 6))
+            for slot in model.slots {
+                var windows = [Window(minutes:10080,used:50,reset:now.addingTimeInterval(300000))!]
+                if service == .claude { windows.insert(Window(minutes:300,used:50,reset:now.addingTimeInterval(9000))!,at:0) }
+                model.accept(slot,Reading(plan:"Pro",windows:windows))
             }
+            popup.placeGlass(at:NSPoint(x:120,y:70))
+            popup.orderBack(nil)
+            let image = try await capture(popup)
+            var count = 0, previous = false
+            for y in 130..<(image.pixelsHigh-170) {
+                guard let c = image.colorAt(x:180,y:y) else { throw ReadIssue.badData }
+                let blue = c.blueComponent - c.redComponent > 0.55
+                if blue && !previous { count += 1 }
+                previous = blue
+            }
+            print(service.rawValue,"visible quota bars",count)
+            guard count == (service == .codex ? 3 : 4) else { throw ReadIssue.badData }
         }
     }
     static func capture(_ popup:Popup) async throws -> NSBitmapImageRep {
@@ -167,21 +155,6 @@ import ScreenCaptureKit
         print("max edge opacity",edges.max() ?? -1)
         guard edges.allSatisfy({ $0 < 0.01 }), values.allSatisfy({ $0 < 0.09 }),
               alpha(face.midX,face.minY-3) > 0.01 else { throw ReadIssue.badData }
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            func surface(_ view:NSView) -> NSGlassEffectView? {
-                if let glass = view as? NSGlassEffectView, glass.convert(glass.bounds,to:nil) == face { return glass }
-                for subview in view.subviews {
-                    if let glass = surface(subview) { return glass }
-                }
-                return nil
-            }
-            guard let glass = surface(popup.contentView!), glass.style == .clear,
-                  glass.cornerRadius == PanelView.cornerRadius, glass.tintColor == nil,
-                  glass.alphaValue == 1, !glass.isHiddenOrHasHiddenAncestor, glass.layer?.mask == nil else {
-                print(name,"missing full-size clear glass")
-                throw ReadIssue.badData
-            }
-        }
         if CommandLine.arguments.count == 2 {
             let dir = URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)
             try image.representation(using:.png,properties:[:])!.write(to:dir.appending(path:name+".png"))

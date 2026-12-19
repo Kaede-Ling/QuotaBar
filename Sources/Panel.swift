@@ -18,7 +18,7 @@ struct PanelView: View {
     @State private var hoveredAccount: Monitor.Slot?
     @State private var draftName = ""
     @FocusState private var editingName: Bool
-    private static let emailHeight: CGFloat = 20
+    private static let headerHeight: CGFloat = 34
     static let transitionDuration = 0.23
     private var motion: Animation? { reduceMotion ? nil : .easeInOut(duration:Self.transitionDuration) }
     private var mode: QuotaMode { model.preferences.mode }
@@ -48,7 +48,7 @@ struct PanelView: View {
         CGFloat(model.activeNotices.count) * Self.noticeHeight + model.slots.map { slot in
             let windows = model.visibleWindows(slot)
             if windows.isEmpty { return CGFloat(82) }
-            return windows.reduce(emailHeight(slot)) { $0 + Self.rowHeight($1) }
+            return windows.reduce(slot.provider == .codex ? 0 : Self.headerHeight) { $0 + Self.rowHeight($1) }
         }.reduce(0,+)
     }
     static func rowHeight(_ w: Window) -> CGFloat {
@@ -81,7 +81,7 @@ struct PanelView: View {
             .animation(motion,value:model.selected)
     }
 
-    private func value(_ w: Window) -> some View {
+    private func value(_ w: Window, widest:String) -> some View {
         HStack(alignment:.firstTextBaseline,spacing:4) {
             if let used = w.used {
                 Text(mode.title).font(.system(size:13,weight:.medium)).foregroundStyle(muted)
@@ -123,10 +123,6 @@ struct PanelView: View {
         .help(w.reset.map { "重置时间 " + $0.formatted(date:.abbreviated,time:.shortened) } ?? w.period)
     }
 
-    private func emailHeight(_ slot:Monitor.Slot) -> CGFloat {
-        slot.provider == .codex && model.readings[slot]?.email != nil ? Self.emailHeight : 0
-    }
-
     private func accountName(_ slot:Monitor.Slot) -> some View {
         let title = model.nickname(slot) ?? slot.title
         let editable = model.readings[slot]?.identity != nil
@@ -136,10 +132,6 @@ struct PanelView: View {
         } label: {
             HStack(spacing:5) {
                 Text(verbatim:title).font(.system(size:15,weight:.semibold)).lineLimit(1)
-                if slot.index == 0 {
-                    Image(systemName:"checkmark.circle.fill").font(.system(size:11)).foregroundStyle(blue)
-                        .accessibilityLabel("当前账号")
-                }
                 if editable {
                     Image(systemName:"pencil").font(.system(size:12,weight:.medium))
                         .foregroundStyle(hoveredAccount == slot ? blue : ink.opacity(dark ? 0.6 : 0.46))
@@ -150,9 +142,8 @@ struct PanelView: View {
                 if inside { hoveredAccount = slot }
                 else if hoveredAccount == slot { hoveredAccount = nil }
             }
-            .help(editable ? "编辑称呼 · " + title : title)
-            .accessibilityLabel(title + (slot.index == 0 ? "，当前账号" : ""))
-            .accessibilityHint(editable ? "编辑称呼" : "")
+            .accessibilityLabel(Text(verbatim:editable ? "编辑称呼，" + title : title))
+            .help(Text(verbatim:model.readings[slot]?.email ?? title))
     }
 
     private func nameEditor(_ slot:Monitor.Slot) -> some View {
@@ -174,50 +165,45 @@ struct PanelView: View {
         }.buttonStyle(.plain)
     }
 
-    @ViewBuilder private func emailLine(_ slot:Monitor.Slot) -> some View {
-        if slot.provider == .codex, let address = model.readings[slot]?.email {
-            HStack(spacing:0) {
-                if let at = address.lastIndex(of:"@") {
-                    Text(verbatim:String(address[..<at])).truncationMode(.middle)
-                    Text(verbatim:String(address[at...])).layoutPriority(1)
-                } else { Text(verbatim:address) }
-            }.font(.system(size:12)).foregroundStyle(ink.opacity(dark ? 0.8 : 0.69))
-                .lineLimit(1).help(address)
-                .accessibilityElement(children:.ignore).accessibilityLabel(Text(verbatim:address))
-                .frame(maxWidth:.infinity,alignment:.leading)
+    @ViewBuilder private func accountHeader(_ slot:Monitor.Slot) -> some View {
+        if model.editingAccount == slot {
+            nameEditor(slot)
+        } else {
+            accountName(slot)
+            if let plan = model.readings[slot]?.plan {
+                Text(plan).lineLimit(1).foregroundStyle(muted).help(plan)
+            }
+            Spacer(minLength:0)
         }
     }
 
-    private func row(_ w: Window, slot: Monitor.Slot, first: Bool) -> some View {
+    private func row(_ w: Window, slot: Monitor.Slot, first: Bool, widest:String) -> some View {
         let codex = slot.provider == .codex
-        let editing = first && model.editingAccount == slot
+        let editing = codex && first && model.editingAccount == slot
         return VStack(spacing:5) {
-            VStack(alignment:.leading,spacing:editing ? 5 : 2) {
-                HStack(alignment:.firstTextBaseline,spacing:6) {
-                    if editing {
-                        nameEditor(slot)
-                    } else if codex {
-                        if first { accountName(slot) }
-                        let extra = [first ? model.readings[slot]?.plan : nil, w.group.isEmpty ? nil : w.group, w.period]
-                            .compactMap { $0 }.joined(separator:" · ")
-                        Text(extra).font(.system(size:13)).foregroundStyle(ink.opacity(dark ? 0.82 : 0.72))
-                            .help(extra).layoutPriority(1)
-                    } else {
-                        Text(w.group.isEmpty ? w.period : w.group).font(.system(size:15,weight:.semibold))
-                        if !w.group.isEmpty { Text(w.period).foregroundStyle(muted).fixedSize() }
-                    }
-                    Spacer(minLength:3)
-                    value(w)
-                }.lineLimit(1).minimumScaleFactor(0.88).frame(height:21)
-                if first { emailLine(slot) }
-            }
+            HStack(alignment:.firstTextBaseline,spacing:6) {
+                if editing {
+                    nameEditor(slot)
+                } else if codex {
+                    if first { accountName(slot) }
+                    let extra = [first ? model.readings[slot]?.plan : nil, w.group.isEmpty ? nil : w.group, w.period]
+                        .compactMap { $0 }.joined(separator:" · ")
+                    Text(extra).font(.system(size:13)).foregroundStyle(ink.opacity(dark ? 0.82 : 0.72))
+                        .help(extra).layoutPriority(1)
+                } else {
+                    Text(w.group.isEmpty ? w.period : w.group).font(.system(size:15,weight:.semibold))
+                    if !w.group.isEmpty { Text(w.period).foregroundStyle(muted).fixedSize() }
+                }
+                Spacer(minLength:3)
+                value(w,widest:widest)
+            }.lineLimit(1).minimumScaleFactor(0.88).frame(height:21)
             if let used = w.used, let percent = w.percent(mode) { bar(w,percent:percent,color:accent(used)) }
             else if let label = w.countdown(at:model.now) { Text(label).foregroundStyle(muted) }
-        }.frame(height:Self.rowHeight(w) + (first ? emailHeight(slot) : 0))
+        }.frame(height:Self.rowHeight(w))
             .accessibilityElement(children:codex && first ? .contain : .combine)
     }
 
-    private static let noticeHeight: CGFloat = 96
+    private static let noticeHeight: CGFloat = 76
     private static let noticeGap: CGFloat = 11
 
     private func resetCard(_ item: ResetNotice) -> some View {
@@ -236,6 +222,7 @@ struct PanelView: View {
                     Text(item.title).font(.system(size:12.5,weight:.semibold))
                     Spacer(minLength:3)
                     HStack(spacing:3) {
+                        if (model.resets[item.provider]?.failures ?? 0) > 0 { Text("更新失败 ·") }
                         Text("AIHOT")
                         Image(systemName:"arrow.up.right").font(.system(size:10,weight:.semibold))
                     }.font(.system(size:11,weight:.medium)).foregroundStyle(hovered ? tint : muted)
@@ -251,7 +238,6 @@ struct PanelView: View {
                         Text(left + "后开始").font(.system(size:11.5)).foregroundStyle(muted)
                     }
                 }
-                Text(item.detail).font(.system(size:11.5)).foregroundStyle(muted)
             }.frame(maxWidth:.infinity,alignment:.leading)
                 .lineLimit(1).minimumScaleFactor(0.86)
                 .padding(.horizontal,13)
@@ -265,26 +251,24 @@ struct PanelView: View {
                 if inside { hoveredNotice = item.id }
                 else if hovered { hoveredNotice = nil }
             }
-            .accessibilityHint("打开 AIHOT 原文")
+            .accessibilityHint(Text(item.detail + "。打开 AIHOT 原文"))
             .padding(.top,Self.noticeGap)
             .help(item.notificationBody(at:model.now) + "。查看 AIHOT 原文")
     }
 
-    private var rows: some View {
-        VStack(spacing:0) {
-            ForEach(model.activeNotices) { resetCard($0) }
-            ForEach(model.slots,id:\.self) { slot in
+    @ViewBuilder private var rows: some View {
+        let widthLabel = widest
+        ForEach(model.activeNotices) { resetCard($0) }
+        ForEach(model.slots,id:\.self) { slot in
+            VStack(spacing:0) {
                 let windows = model.visibleWindows(slot)
                 if windows.isEmpty {
                     let issue = model.readings[slot]?.issue
-                    VStack(alignment:.leading,spacing:3) {
-                        HStack(spacing:7) {
-                            if slot.provider == .codex {
-                                if model.readings[slot]?.identity == nil { Text(slot.title).fontWeight(.semibold) }
-                                else if model.editingAccount == slot { nameEditor(slot) }
-                                else { accountName(slot) }
-                            } else if let plan = model.readings[slot]?.plan { Text(plan).foregroundStyle(muted) }
-                            Spacer()
+                    HStack(spacing:7) {
+                        if model.editingAccount == slot { nameEditor(slot) }
+                        else {
+                            accountName(slot)
+                            Spacer(minLength:0)
                             if model.duplicate(slot) { Text("账号重复，请切换账号") }
                             else if let issue { Text(issue.message(for:slot.provider)) }
                             else { Text("正在查询额度…") }
@@ -292,11 +276,14 @@ struct PanelView: View {
                                 Button("登录") { model.connect(slot.index) }.disabled(model.login != nil)
                             }
                         }
-                        emailLine(slot)
-                    }.frame(height:82)
+                    }.lineLimit(1).frame(height:82)
                 } else {
+                    if slot.provider != .codex {
+                        HStack(alignment:.firstTextBaseline,spacing:6) { accountHeader(slot) }
+                            .frame(height:Self.headerHeight,alignment:.bottom)
+                    }
                     ForEach(windows.indices,id:\.self) { j in
-                        row(windows[j],slot:slot,first:j == 0)
+                        row(windows[j],slot:slot,first:j == 0,widest:widthLabel)
                     }
                 }
             }
@@ -305,25 +292,19 @@ struct PanelView: View {
 
     private var footer: some View {
         HStack(spacing:12) {
-            if model.selected == .codex {
-                if model.accounts.count == 1, let next = model.addIndex {
-                    Button { model.connect(next) } label: {
-                        Label("添加账号",systemImage:"person.badge.plus")
-                    }.disabled(model.login != nil)
-                } else {
-                    Menu {
-                        if let next = model.addIndex {
-                            Button("添加账号") { model.connect(next) }
-                        }
-                        ForEach(model.accounts.filter { $0 > 0 },id:\.self) { i in
-                            let label = model.nickname(.init(.codex,i)) ?? Monitor.Slot(.codex,i).title
-                            Button("重新登录 · " + label) { model.connect(i) }
-                        }
-                    } label: { Label("管理账号",systemImage:"person.2") }
-                        .menuStyle(.borderlessButton).fixedSize().disabled(model.login != nil)
-                }
-            } else if let plan = model.readings[model.slots[0]]?.plan {
-                Text(plan).help(plan).lineLimit(1)
+            if model.slots.count == 1 {
+                Button { model.connect(model.addIndex) } label: {
+                    Label("添加账号",systemImage:"person.badge.plus")
+                }.disabled(model.login != nil)
+            } else {
+                Menu {
+                    Button("添加账号") { model.connect(model.addIndex) }
+                    ForEach(model.slots.dropFirst(),id:\.self) { slot in
+                        Button("重新登录 · " + (model.nickname(slot) ?? slot.title)) { model.connect(slot.index) }
+                            .disabled(model.busy.contains(slot))
+                    }
+                } label: { Label("管理账号",systemImage:"person.2") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(model.login != nil)
             }
             Spacer(minLength:2)
             Text(model.timeLabel).font(.system(size:12)).foregroundStyle(muted).fixedSize()
@@ -346,8 +327,8 @@ struct PanelView: View {
             ZStack(alignment:.top) {
                 Group {
                     if rowsHeight > 510 {
-                        ScrollView { rows }.frame(height:510)
-                    } else { rows }
+                        ScrollView { LazyVStack(spacing:0) { rows } }.frame(height:510)
+                    } else { VStack(spacing:0) { rows } }
                 }
                 .id(model.selected)
                 .transition(pageTransition(from:forward ? 32 : -32))
@@ -374,37 +355,19 @@ struct PanelView: View {
             .animation(motion,value:model.showingSettings)
             .padding(.horizontal,19).frame(width:Self.width,height:fillsWindow ? nil : height,alignment:.top)
             .frame(minHeight:0,maxHeight:fillsWindow ? .infinity : nil,alignment:.top)
-            .clipShape(outline)
             .background {
-                if reduceTransparency {
-                    outline.fill(Color(nsColor:.windowBackgroundColor))
-                        .shadow(color:.black.opacity(0.17),radius:8,x:0,y:8)
-                } else {
-                    PanelGlass()
-                        .background {
-                            outline.fill(.ultraThinMaterial)
-                                .opacity(model.appearance.blurAmount)
-                        }
-                        .allowsHitTesting(false)
-                }
+                if reduceTransparency { outline.fill(Color(nsColor:.windowBackgroundColor)) }
             }
+            .background((dark ? Color(rgb:0x17152D).opacity(0.4) : .white.opacity(0.43)), in:outline)
+            .glassEffect(reduceTransparency ? .identity : (dark ? .clear : .regular),in:outline)
+            .overlay {
+                outline.strokeBorder(
+                    LinearGradient(colors:[.white.opacity(0.94),.white.opacity(0.45),.white.opacity(0.04),.white.opacity(0.1),.white.opacity(0.64)],startPoint:.topLeading,endPoint:.bottomTrailing),lineWidth:1)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(outline)
+            .shadow(color:.black.opacity(0.17),radius:8,x:0,y:8)
     }
-}
-
-// Leave the complete surface, including its edges, to AppKit.
-private struct PanelGlass: NSViewRepresentable {
-    func makeNSView(context:Context) -> NSGlassEffectView {
-        let glass = NSGlassEffectView()
-        glass.style = .clear
-        glass.cornerRadius = PanelView.cornerRadius
-        let shadow = NSShadow()
-        shadow.shadowOffset = NSSize(width:0,height:-8)
-        shadow.shadowBlurRadius = 7
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.15)
-        glass.shadow = shadow
-        return glass
-    }
-    func updateNSView(_ glass:NSGlassEffectView,context:Context) {}
 }
 
 // Keep the native window rectangular and transparent. Only the glass casts a shadow.

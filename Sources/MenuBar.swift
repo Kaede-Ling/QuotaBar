@@ -108,13 +108,14 @@ extension Monitor.Slot {
         case .codex:
             let account = compact ? "Codex " + (nickname ?? "#\(index+1)") : "Codex · " + (nickname ?? title)
             return group.isEmpty ? account : account + " " + group
-        case .claude:
-            let name = compact ? "Claude" : "Claude Code"
-            return group.isEmpty ? name : name + " " + group
-        case .agy:
-            if group.isEmpty { return "Antigravity" }
-            if compact { return group == "Claude / GPT" ? "AG·Claude/GPT" : "AG·" + group }
-            return "Antigravity · " + group
+        case .claude, .agy:
+            let service = provider == .claude ? "Claude" : "AG"
+            let account = nickname.map { compact ? " " + $0 : " · " + $0 } ?? ""
+            if compact {
+                let groupLabel = group.replacingOccurrences(of:" / ",with:"/")
+                return service + account + (groupLabel.isEmpty ? "" : "·" + groupLabel)
+            }
+            return provider.rawValue + account + (group.isEmpty ? "" : " · " + group)
         }
     }
 }
@@ -130,7 +131,11 @@ struct MenuRow: Identifiable {
 
 extension Monitor {
     var menuSlots: [Slot] {
-        accounts.map { Slot(.codex,$0) } + [Slot(.claude),Slot(.agy)]
+        Provider.allCases.flatMap { service in indices(service).map { Slot(service,$0) } }
+    }
+
+    private func menuAlias(_ slot:Slot) -> String? {
+        nickname(slot) ?? (slot.provider != .codex && indices(slot.provider).count > 1 ? slot.title : nil)
     }
 
     func pins(for slot: Slot) -> Set<MenuPreferences.Pin> {
@@ -160,7 +165,7 @@ extension Monitor {
         menuSlots.flatMap { slot -> [MenuRow] in
             let options = choices(for:slot)
             let names = options.reduce(into:[String]()) { if !$0.contains($1.group) { $0.append($1.group) } }
-            let alias = nickname(slot)
+            let alias = menuAlias(slot)
             if names.isEmpty { return [MenuRow(slot:slot,nickname:alias,group:"",periods:[])] }
             return names.map { group in
                 MenuRow(slot:slot,nickname:alias,group:group,periods:options.filter { $0.group == group }.map(\.period))
@@ -172,13 +177,13 @@ extension Monitor {
         menuSlots.flatMap { slot -> [MenuEntry] in
             guard !duplicate(slot) else { return [] }
             let selected = pins(for:slot)
-            let alias = nickname(slot)
+            let alias = menuAlias(slot)
             if slot.provider == .codex && preferences.selected[slot.preferenceKey] == nil && selected.isEmpty {
                 return [MenuEntry(slot:slot,group:"",source:slot.name(group:"",compact:true,nickname:alias),nickname:alias,period:"",window:nil)]
             }
             return choices(for:slot).filter(selected.contains).map { pin in
                 let window = visibleWindows(slot).first { $0.used != nil && MenuPreferences.Pin($0) == pin }
-                let single = slot.provider == .codex && accounts.count == 1 && pin.group.isEmpty && alias == nil
+                let single = slot.provider == .codex && indices(.codex).count == 1 && pin.group.isEmpty && alias == nil
                 let source = single ? "Codex" : slot.name(group:pin.group,compact:true,nickname:alias)
                 return MenuEntry(slot:slot,group:pin.group,source:source,nickname:alias,period:pin.period,window:window)
             }

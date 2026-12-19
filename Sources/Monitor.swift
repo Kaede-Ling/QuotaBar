@@ -1,33 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct PanelAppearance: Equatable {
-    private static let defaultStrength = 65.0
-    var strength: Double = Self.defaultStrength
-
-    // Fade fine text early while keeping the last part of the slider adjustable.
-    var blurAmount: Double {
-        let position = strength / 100
-        return 5 * position / (1 + 4 * position)
-    }
-
-    private static let key = "panelAppearance"
-    static func load(_ defaults:UserDefaults) -> Self {
-        if let strength = defaults.object(forKey:key) as? Double, (0...100).contains(strength) {
-            return Self(strength:strength)
-        }
-        // Older builds stored blur and transparency separately.
-        guard let data = defaults.data(forKey:key),
-              let old = try? JSONDecoder().decode([String:Double].self,from:data),
-              let blur = old["blur"] ?? old["transparency"], (0...100).contains(blur) else { return Self() }
-        return Self(strength:blur.rounded())
-    }
-    func save(_ defaults:UserDefaults) {
-        if self == Self() { defaults.removeObject(forKey:Self.key) }
-        else { defaults.set(strength,forKey:Self.key) }
-    }
-}
-
 @MainActor final class Monitor: ObservableObject {
     struct Slot: Hashable, Sendable {
         var provider: Provider
@@ -36,13 +9,10 @@ struct PanelAppearance: Equatable {
             self.provider = provider
             self.index = index
         }
-        var title: String { ["主账号","账号 2","账号 3"][index] }
+        var title: String { index == 0 ? "主账号" : "账号 \(index + 1)" }
     }
 
     private let defaults: UserDefaults
-    @Published var appearance: PanelAppearance {
-        didSet { if appearance != oldValue { appearance.save(defaults) } }
-    }
     @Published var preferences: MenuPreferences {
         didSet {
             guard preferences != oldValue else { return }
@@ -55,25 +25,24 @@ struct PanelAppearance: Equatable {
     @Published private var nicknames: [String:String]
 
     func nickname(_ slot: Slot) -> String? {
-        guard slot.provider == .codex, let key = readings[slot]?.identity else { return nil }
+        guard let key = readings[slot]?.identity else { return nil }
         return nicknames[key]
     }
 
     func rename(_ slot:Slot, to draft:String) {
-        guard slot.provider == .codex, let key = readings[slot]?.identity else { return }
+        guard let key = readings[slot]?.identity else { return }
         let name = draft.split(whereSeparator: \.isWhitespace).joined(separator:" ")
         nicknames[key] = name.isEmpty ? nil : name
-        defaults.set(nicknames,forKey:"codexNicknames")
+        defaults.set(nicknames,forKey:"accountNicknames")
         editingAccount = nil
         changed?()
     }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.nicknames = defaults.dictionary(forKey:"codexNicknames") as? [String:String] ?? [:]
-        self.appearance = PanelAppearance.load(defaults)
+        self.nicknames = (defaults.dictionary(forKey:"accountNicknames") ?? defaults.dictionary(forKey:"codexNicknames")) as? [String:String] ?? [:]
         self.preferences = MenuPreferences.load(defaults)
-        self.accounts = Clients.configured(defaults)
+        self.accounts = Dictionary(uniqueKeysWithValues:Provider.allCases.map { ($0,Clients.configured($0,defaults)) })
         notifications = defaults.bool(forKey:"aihotNotifications")
         for service in Provider.allCases {
             if let data = defaults.data(forKey:"aihot." + service.tool),
@@ -176,32 +145,34 @@ struct PanelAppearance: Equatable {
 
     @Published var selected = Provider.codex { didSet { editingAccount = nil; changed?() } }
     @Published var now = Date()
-    @Published var accounts: [Int]
+    @Published var accounts: [Provider:[Int]]
     @Published var readings: [Slot: Reading] = [:]
+    private var duplicates = Set<Slot>()
     @Published var updated: [Slot: Date] = [:]
     @Published var busy = Set<Slot>()
-    @Published var login: Int?
-    @Published var loginFailed = false
+    @Published var login: Slot?
+    @Published var loginFailed: Provider?
+    private var refreshTasks: [Provider:Task<Void,Never>] = [:]
     var changed: (() -> Void)?
     private var timer: Timer?
     private var nextScan = Date.distantPast
 
-    var slots: [Slot] {
-        selected == .codex ? accounts.map { Slot(.codex,$0) } : [Slot(selected)]
-    }
+    func indices(_ service: Provider) -> [Int] { accounts[service] ?? [0] }
+    var slots: [Slot] { indices(selected).map { Slot(selected,$0) } }
     var isBusy: Bool { slots.contains(where: busy.contains) }
-    var addIndex: Int? { [1,2].first { !accounts.contains($0) } }
-    func duplicate(_ slot: Slot) -> Bool {
-        guard slot.provider == .codex, let key = readings[slot]?.identity else { return false }
-        return accounts.contains { $0 < slot.index && readings[Slot(.codex,$0)]?.identity == key }
+    var addIndex: Int {
+        let current = indices(selected)
+        for (candidate,index) in current.enumerated() where candidate != index { return candidate }
+        return current.count
     }
+    func duplicate(_ slot: Slot) -> Bool { duplicates.contains(slot) }
     func visibleWindows(_ slot: Slot) -> [Window] {
         if duplicate(slot) { return [] }
         return readings[slot]?.windows ?? []
     }
     var timeLabel: String {
-        if selected == .codex && login != nil { return "等待浏览器登录" }
-        if selected == .codex && loginFailed { return "登录未完成" }
+        if login?.provider == selected { return "等待浏览器登录" }
+        if loginFailed == selected { return "登录未完成" }
         if isBusy { return "正在更新" }
         guard let d = slots.compactMap({ updated[$0] }).max() else { return "" }
         let minutes = Int(now.timeIntervalSince(d) / 60)
@@ -232,12 +203,14 @@ struct PanelAppearance: Equatable {
         }
     }
     func refresh(_ service: Provider) {
-        for i in (service == .codex ? accounts : [0]) { update(Slot(service,i)) }
+        for i in indices(service) { update(Slot(service,i)) }
     }
     private func update(_ slot: Slot) {
-        if slot.provider == .codex && login == slot.index { return }
-        guard busy.insert(slot).inserted else { return }
-        Task {
+        guard login != slot, busy.insert(slot).inserted else { return }
+        // Only one quota query per service runs at a time, even on a manual refresh.
+        let previous = refreshTasks[slot.provider]
+        refreshTasks[slot.provider] = Task {
+            await previous?.value
             let result = await Task.detached(priority:.utility) { Clients.load(slot.provider,index:slot.index) }.value
             accept(slot, result)
         }
@@ -245,6 +218,12 @@ struct PanelAppearance: Equatable {
     func accept(_ slot: Slot, _ result: Reading) {
         if editingAccount == slot && readings[slot]?.identity != result.identity { editingAccount = nil }
         readings[slot] = result
+        var seen = Set<String>()
+        for index in indices(slot.provider) {
+            let entry = Slot(slot.provider,index)
+            if let key = readings[entry]?.identity, !seen.insert(key).inserted { duplicates.insert(entry) }
+            else { duplicates.remove(entry) }
+        }
         now = Date()
         updated[slot] = result.issue == nil ? now : nil
         busy.remove(slot)
@@ -252,29 +231,28 @@ struct PanelAppearance: Equatable {
     }
 
     func connect(_ index: Int) {
-        guard login == nil, let home = Clients.home(index), !busy.contains(Slot(.codex,index)) else { return }
-        login = index
-        loginFailed = false
+        let slot = Slot(selected,index)
+        guard login == nil, let home = Clients.home(slot.provider,index), !busy.contains(slot) else { return }
+        login = slot
+        loginFailed = nil
         Task {
-            let response: Reading? = await Task.detached(priority:.userInitiated) {
-                do {
-                    try FileManager.default.createDirectory(at:home, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
-                    return try Clients.codex(at:home) { url in
-                        Task { @MainActor in NSWorkspace.shared.open(url) }
-                    }
-                } catch { return nil }
+            let response = await Task.detached(priority:.userInitiated) {
+                try? Clients.connect(slot.provider,at:home) { url in
+                    Task { @MainActor in NSWorkspace.shared.open(url) }
+                }
             }.value
             login = nil
+            let existing = indices(slot.provider)
             if let response {
-                if !accounts.contains(index) {
-                    accounts.append(index)
-                    accounts.sort()
-                    defaults.set(accounts.filter { $0 > 0 },forKey:"connectedAccounts")
+                if !existing.contains(index) {
+                    let connected = (existing + [index]).sorted()
+                    accounts[slot.provider] = connected
+                    defaults.set(connected.filter { $0 > 0 },forKey:slot.provider.accountsKey)
                 }
-                accept(Slot(.codex,index),response)
+                accept(slot,response)
             } else {
-                loginFailed = true
-                if accounts.contains(index) { update(Slot(.codex,index)) }
+                loginFailed = slot.provider
+                if existing.contains(index) { update(slot) }
             }
         }
     }

@@ -20,7 +20,8 @@ private final class Child {
         env["PATH"] = paths.joined(separator: ":")
         env["LANG"] = "en_US.UTF-8"
         env["TERM"] = terminal == nil ? "dumb" : "xterm-256color"
-        if provider == .codex { env["CODEX_HOME"] = home?.path ?? inherited["CODEX_HOME"] }
+        let key = provider.profileVariable
+        env[key] = home?.path ?? inherited[key]
         task.environment = env
         task.currentDirectoryURL = fm.temporaryDirectory
         task.standardError = terminal ?? .nullDevice
@@ -44,13 +45,17 @@ private final class Child {
         if task.isRunning { task.terminate() }
     }
 
-    static func call(_ provider: Provider, _ args: [String]) throws -> Data {
-        let child = try Child(provider, args: args)
-        defer { child.stop() }
-        try child.input.fileHandleForWriting.close()
-        let result = try child.output.fileHandleForReading.readToEnd() ?? Data()
-        child.task.waitUntilExit()
-        if child.task.terminationReason == .uncaughtSignal { throw ReadIssue.timeout }
+    func finish() throws -> Data {
+        defer { stop() }
+        try input.fileHandleForWriting.close()
+        let result = try output.fileHandleForReading.readToEnd() ?? Data()
+        task.waitUntilExit()
+        if task.terminationReason == .uncaughtSignal { throw ReadIssue.timeout }
+        return result
+    }
+
+    static func call(_ provider: Provider, _ args: [String], at home:URL?) throws -> Data {
+        let result = try Child(provider,args:args,home:home).finish()
         guard !result.isEmpty else { throw ReadIssue.unavailable }
         return result
     }
@@ -96,23 +101,31 @@ private final class Child {
 }
 
 enum Clients {
-    static var root: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appending(path:"QuotaBar/Codex",directoryHint:.isDirectory)
-    }
-    static func home(_ index: Int) -> URL? {
-        index == 0 ? nil : root.appending(path: String(index + 1),directoryHint:.isDirectory)
+    static func home(_ provider: Provider, _ index: Int) -> URL? {
+        guard index > 0 else { return nil }
+        return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appending(path:"QuotaBar/\(provider.rawValue)/\(index + 1)",directoryHint:.isDirectory)
     }
 
-    static func configured(_ settings: UserDefaults = .standard) -> [Int] {
-        let connected = settings.array(forKey:"connectedAccounts") as? [Int] ?? []
-        return [0] + [1,2].filter(connected.contains)
+    static func configured(_ service:Provider, _ settings:UserDefaults = .standard) -> [Int] {
+        let connected = settings.array(forKey:service.accountsKey) as? [Int] ?? []
+        return [0] + Set(connected.filter { $0 > 0 && $0 < Int.max }).sorted()
+    }
+
+    static func connect(_ provider:Provider, at home:URL, open:@escaping @Sendable (URL) -> Void) throws -> Reading {
+        try FileManager.default.createDirectory(at:home,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        if provider == .codex { return try codex(at:home,login:open) }
+        let args = provider == .claude ? ["auth","login","--claudeai"] : ["login"]
+        let login = try Child(provider,args:args,home:home,seconds:300)
+        _ = try login.finish()
+        guard login.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
+        return try provider == .claude ? claude(at:home) : antigravity(at:home)
     }
 
     static func codex(at location: URL?, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
         let client = try Child(.codex, args:["app-server","--listen","stdio://"], home:location, seconds: login == nil ? 30 : 300)
         defer { client.stop() }
-        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":"1.0"]])
+        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":"1.1"]])
         try client.send(["method":"initialized","params":[:]])
         if let login {
             let answer = try client.request(2,"account/login/start",params:["type":"chatgpt"])
@@ -137,18 +150,35 @@ enum Clients {
         }
     }
 
-    static func claude() throws -> Reading {
-        let auth = try Parse.object(Child.call(.claude, ["auth","status","--json"]))
+    static func claude(at home:URL?) throws -> Reading {
+        let auth = try Parse.object(Child.call(.claude, ["auth","status","--json"],at:home))
         guard auth["loggedIn"] as? Bool == true else { throw ReadIssue.signedOut }
         guard auth["authMethod"] as? String == "claude.ai" else { throw ReadIssue.unsupported }
-        let bytes = try Child.call(.claude, ["--safe-mode","--strict-mcp-config","--settings",
-            #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#, "--no-session-persistence","/usage"])
-        return Parse.claude(auth: auth, usage:String(decoding:bytes,as:UTF8.self), now:Date())
+        do {
+            let bytes = try Child.call(.claude, ["--safe-mode","--strict-mcp-config","--settings",
+                #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#, "--no-session-persistence","/usage"],at:home)
+            return Parse.claude(auth:auth,usage:String(decoding:bytes,as:UTF8.self),now:Date())
+        } catch {
+            var reading = Parse.claude(auth:auth,usage:"",now:Date())
+            reading.issue = error as? ReadIssue ?? .unavailable
+            return reading
+        }
     }
 
-    // The official statusLine is the only agy response containing both plan_tier and quota.
+    static func antigravity(at home:URL?) throws -> Reading {
+        let status = try Child(.agy,args:["login","--status"],home:home)
+        let text = try status.finish()
+        guard status.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
+        let email = Parse.antigravityEmail(String(decoding:text,as:UTF8.self))
+        let reading: Reading
+        do { reading = try antigravityQuota(at:home) }
+        catch { reading = .failed(error as? ReadIssue ?? .unavailable) }
+        return reading.identifying(.agy,email:email)
+    }
+
+    // The official statusLine includes both plan_tier and quota.
     // Its command applies to this process only. No input, prompt or project is sent.
-    static func antigravity() throws -> Reading {
+    private static func antigravityQuota(at home:URL?) throws -> Reading {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appending(path:"QuotaBar-" + UUID().uuidString, directoryHint:.isDirectory)
         try fm.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -163,7 +193,7 @@ enum Clients {
         guard openpty(&master,&slave,nil,nil,&size) == 0 else { throw ReadIssue.unavailable }
         let screen = FileHandle(fileDescriptor:master, closeOnDealloc:true)
         let terminal = FileHandle(fileDescriptor:slave,closeOnDealloc:true)
-        let child = try Child(.agy,args:["--settings",arg],seconds:18,terminal:terminal)
+        let child = try Child(.agy,args:["--no-server","--settings",arg],home:home,seconds:18,terminal:terminal)
         defer { child.stop(); try? screen.close(); try? terminal.close() }
         let deadline = DispatchTime.now() + .seconds(16)
         var latest: Reading?
@@ -185,10 +215,11 @@ enum Clients {
 
     static func load(_ provider: Provider, index: Int = 0) -> Reading {
         do {
+            let location = home(provider,index)
             switch provider {
-            case .codex: return try codex(at:home(index))
-            case .claude: return try claude()
-            case .agy: return try antigravity()
+            case .codex: return try codex(at:location)
+            case .claude: return try claude(at:location)
+            case .agy: return try antigravity(at:location)
             }
         } catch let error as ReadIssue { return .failed(error) }
         catch { return .failed(.unavailable) }

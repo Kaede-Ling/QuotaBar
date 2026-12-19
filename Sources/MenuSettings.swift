@@ -9,12 +9,10 @@ struct MenuSettings: View {
 
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private static let rowHeight: CGFloat = 34
     private static let listLimit: CGFloat = 204
     private static let modeHeight: CGFloat = 42
-    private static let appearanceHeight: CGFloat = 52
 
     private static func quotaHeight(_ row: MenuRow) -> CGFloat {
         rowHeight * CGFloat(max(1,(row.periods.count + 1) / 2))
@@ -22,7 +20,7 @@ struct MenuSettings: View {
 
     static func height(for model: Monitor) -> CGFloat {
         let list = model.menuRows.reduce(CGFloat(0)) { $0 + quotaHeight($1) }
-        return 322 + modeHeight + appearanceHeight + min(list,listLimit) + (model.permissionNeeded ? 26 : 0)
+        return 322 + modeHeight + min(list,listLimit) + (model.permissionNeeded ? 26 : 0)
     }
 
     private func segments<T:Hashable>(_ options:[T],value:Binding<T>,title:KeyPath<T,String>,id:String) -> some View {
@@ -52,31 +50,6 @@ struct MenuSettings: View {
         .padding(3).background(ink.opacity(0.055),in:.rect(cornerRadius:10))
     }
 
-    private var appearanceControls: some View {
-        let percent = "\(Int(model.appearance.strength.rounded()))%"
-        let strength = Binding(get:{ model.appearance.strength },set:{ model.appearance.strength = $0.rounded() })
-        return HStack(spacing:10) {
-            Text("背景模糊度").fontWeight(.semibold)
-            if reduceTransparency {
-                Spacer()
-                Text("系统已开启「减少透明度」").font(.system(size:12)).foregroundStyle(muted)
-            } else {
-                Slider(value:strength,in:0...100)
-                    .tint(blue)
-                    .accessibilityLabel("背景模糊度").accessibilityValue(percent)
-                    .help("向右拖动，玻璃背后的内容会更模糊")
-                Text(percent).monospacedDigit().foregroundStyle(muted)
-                    .frame(width:38,alignment:.trailing).accessibilityHidden(true)
-                Button { model.appearance = .init() } label: {
-                    Image(systemName:"arrow.counterclockwise").frame(width:22,height:28)
-                }.buttonStyle(.plain).foregroundStyle(blue)
-                    .accessibilityLabel("重置模糊度").help("重置模糊度")
-                    .disabled(model.appearance == .init())
-            }
-        }.frame(height:Self.appearanceHeight)
-            .overlay(alignment:.bottom) { Rectangle().fill(line).frame(height:0.5) }
-    }
-
     private var preview: some View {
         let entries = model.entries
         let labels = model.menuDetails(entries)
@@ -104,7 +77,12 @@ struct MenuSettings: View {
 
     private func source(_ row: MenuRow) -> some View {
         HStack(spacing:4) {
-            Text(row.title).lineLimit(1).minimumScaleFactor(0.86).help(row.title)
+            VStack(alignment:.leading,spacing:0) {
+                if row.nickname != nil && !row.group.isEmpty {
+                    Text(row.slot.name(group:"",compact:false,nickname:row.nickname))
+                    Text(row.group).font(.system(size:11.5)).foregroundStyle(muted)
+                } else { Text(row.title) }
+            }.lineLimit(1).minimumScaleFactor(0.86).help(row.title)
             Spacer(minLength:0)
             if row.periods.isEmpty {
                 Text(model.duplicate(row.slot) ? "账号重复" : model.busy.contains(row.slot) ? "查询中" : "暂无读数")
@@ -126,7 +104,7 @@ struct MenuSettings: View {
     var body: some View {
         let rows = model.menuRows
         let listHeight = rows.reduce(CGFloat(0)) { $0 + Self.quotaHeight($1) }
-        let list = VStack(spacing:0) { ForEach(rows) { source($0) } }
+        let list = ForEach(rows) { source($0) }
         VStack(spacing:0) {
             HStack {
                 Text("菜单栏设置").font(.system(size:16,weight:.bold))
@@ -152,7 +130,6 @@ struct MenuSettings: View {
                 Toggle("重置倒计时",isOn:$model.preferences.showTimer)
             }.toggleStyle(.checkbox).frame(height:48)
             Rectangle().fill(line).frame(height:0.5)
-            appearanceControls
             HStack {
                 Text("菜单栏项目").font(.system(size:13,weight:.semibold))
                 Spacer()
@@ -161,8 +138,8 @@ struct MenuSettings: View {
                     .disabled(model.preferences == MenuPreferences())
             }.frame(height:40)
             if listHeight > Self.listLimit {
-                ScrollView { list }.frame(height:Self.listLimit)
-            } else { list }
+                ScrollView { LazyVStack(spacing:0) { list } }.frame(height:Self.listLimit)
+            } else { VStack(spacing:0) { list } }
             Color.clear.frame(height:12)
             Rectangle().fill(line).frame(height:1)
             HStack {

@@ -228,7 +228,7 @@ enum ResetClient {
         defer { client.finishTasksAndInvalidate() }
         var request = URLRequest(url:provider.resetAPI,timeoutInterval:18)
         request.setValue("gzip",forHTTPHeaderField:"Accept-Encoding")
-        request.setValue("QuotaBar/1.0",forHTTPHeaderField:"User-Agent")
+        request.setValue("QuotaBar/1.1",forHTTPHeaderField:"User-Agent")
         request.setValue(etag,forHTTPHeaderField:"If-None-Match")
         do {
             let (data,response) = try await client.data(for:request)

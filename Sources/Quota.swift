@@ -4,6 +4,18 @@ import CryptoKit
 enum Provider: String, CaseIterable, Sendable {
     case codex = "Codex", claude = "Claude Code", agy = "Antigravity"
 
+    var profileVariable: String {
+        switch self {
+        case .codex: "CODEX_HOME"
+        case .claude: "CLAUDE_CONFIG_DIR"
+        case .agy: "HOME"
+        }
+    }
+
+    var accountsKey: String {
+        self == .codex ? "connectedAccounts" : "connectedAccounts." + tool
+    }
+
     var tool: String {
         switch self {
         case .codex: "codex"
@@ -125,6 +137,17 @@ struct Reading: Sendable {
     var summary: Window? {
         windows.first(where: { $0.minutes == Window.week && $0.used != nil }) ?? windows.first { $0.used != nil }
     }
+    func identifying(_ service:Provider, email raw:String?, workspace:String? = nil) -> Reading {
+        guard let email = raw?.trimmingCharacters(in:.whitespacesAndNewlines), !email.isEmpty else { return self }
+        // Keep existing Codex keys and separate the other services' local aliases.
+        let prefix = service == .codex ? "" : service.tool + "\u{0}"
+        let key = prefix + email.lowercased() + "\u{0}" + (workspace ?? "")
+        var result = self
+        result.email = email
+        result.identity = Data(SHA256.hash(data:Data(key.utf8))).base64EncodedString()
+        return result
+    }
+
     static func failed(_ issue: ReadIssue) -> Self { .init(plan: nil, windows: [], issue: issue) }
 }
 
@@ -158,15 +181,12 @@ enum Parse {
                                   used: number(data["usedPercent"]), reset: reset) { windows.append(w) }
             }
         }
-        let email = (account["email"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
-        let address = email.flatMap { $0.isEmpty ? nil : $0 }
-        // Bind local names to the signed-in account without writing its address to preferences.
-        let identity = address.map { value in
-            let workspace = account["workspaceName"] as? String ?? ""
-            let key = value.lowercased() + "\u{0}" + workspace
-            return Data(SHA256.hash(data:Data(key.utf8))).base64EncodedString()
-        }
-        return Reading(plan:plan,windows:windows,email:address,identity:identity,issue:windows.isEmpty ? .badData : nil)
+        return Reading(plan:plan,windows:windows,issue:windows.isEmpty ? .badData : nil)
+            .identifying(.codex,email:account["email"] as? String,workspace:account["workspaceName"] as? String)
+    }
+
+    static func antigravityEmail(_ status:String) -> String? {
+        status.split(whereSeparator: \.isWhitespace).first { $0.contains("@") }.map(String.init)
     }
 
     static func antigravity(_ data: Data) throws -> Reading {
@@ -218,6 +238,7 @@ enum Parse {
             if let w = Window(group, minutes: minutes, used: used, reset: reset) { windows.append(w) }
         }
         return Reading(plan: planName(auth["subscriptionType"] as? String), windows: windows, issue: windows.isEmpty ? .badData : nil)
+            .identifying(.claude,email:auth["email"] as? String,workspace:auth["orgId"] as? String)
     }
 
     // Claude prints a local clock time without a year. Resolve the next occurrence in its own time zone.

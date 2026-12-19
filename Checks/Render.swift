@@ -40,13 +40,13 @@ struct Wallpaper: View {
             let reading = Clients.load(p)
             guard !reading.windows.isEmpty else { fatalError("查询失败 \(p)") }
             print(p.rawValue, reading.plan ?? "—",reading.windows.count)
-            m.accounts = [0]
+            m.accounts[p] = [0]
             m.selected = p
             m.accept(.init(p),reading)
             return m
         }
         let example = Monitor()
-        example.accounts = [0,1,2]
+        example.accounts[.codex] = [0,1,2]
         for (idx,item) in ["Pro Lite","Plus","Pro"].enumerated() {
             let data = Window(minutes:Window.week, used:[77,32,9][idx],reset:Date().addingTimeInterval([122,58,148][idx]*3600))!
             example.accept(.init(.codex,idx), Reading(plan:item,windows:[data]))
@@ -74,7 +74,7 @@ struct Wallpaper: View {
         }
         let installed = Monitor(defaults:UserDefaults(suiteName:"local.kaede.QuotaBar")!)
         installed.showingSettings = true
-        installed.accounts = [0]
+        installed.accounts = [:]
         for m in live {
             installed.accept(.init(m.selected),m.readings[.init(m.selected)]!)
             if let state = installed.resets[m.selected] {
