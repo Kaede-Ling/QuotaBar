@@ -1,3 +1,5 @@
+<img src="Preview/QuotaBar.png" width="96" alt="QuotaBar 玻璃水位图标">
+
 # QuotaBar
 
 macOS 26 及以上的原生菜单栏应用。点击菜单栏图标，在 Codex、Claude Code 和 Antigravity 之间切换。每 5 分钟重新查询个人用量，在已知重置时间到达时也会刷新。刷新按钮只查当前服务的个人额度。

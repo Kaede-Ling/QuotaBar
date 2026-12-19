@@ -12,7 +12,7 @@ image="$work/image"
 app="$image/QuotaBar.app"
 binary="$app/Contents/MacOS/QuotaBar"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp LICENSE "$app/Contents/Resources/"
+cp LICENSE Resources/QuotaBar.icns "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 for arch in arm64 x86_64; do
     swiftc "${common[@]}" -target "$arch-apple-macosx26.0" -O Sources/*.swift -o "$work/$arch"
