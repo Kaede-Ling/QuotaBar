@@ -102,12 +102,13 @@ struct Window: Sendable {
         return "\(available ?? 0) 次"
     }
 
-    func elapsed(at now: Date) -> Double? {
+    func timeFraction(_ mode:QuotaMode, at now:Date) -> Double? {
         guard let minutes, let reset, reset > now else { return nil }
         let left = reset.timeIntervalSince(now)
         let length = Double(minutes) * 60
         guard left <= length else { return nil }
-        return 1 - left / length
+        let remaining = left / length
+        return mode == .used ? 1 - remaining : remaining
     }
 
     func resetStamp(at now:Date, zone:TimeZone = .autoupdatingCurrent) -> String? {

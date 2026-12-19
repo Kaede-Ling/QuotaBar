@@ -22,20 +22,27 @@ import SwiftUI
         check(Window(minutes:60,used:0)?.value(.remaining) == "100%" && Window(minutes:60,used:100)?.value(.remaining) == "0%","remaining limits")
         check(Window(minutes:60,used:0.12)?.value(.remaining) == ">99%" && Window(minutes:60,used:99.6)?.value(.remaining) == "<1%","remaining near limits")
         check(Window(minutes:60,used:34.5)?.value(.remaining) == "65%","rounded values add to one hundred")
-        check(first.summary?.elapsed(at:now) == 0.5, "time center")
-        check(first.summary?.elapsed(at:end) == nil && first.summary?.countdown(at:end) == "等待更新","crossing reset")
+        let cycle = Window(minutes:300,used:77,reset:now.addingTimeInterval(5*3600))!
+        let times = [0,75,150,225].map { now.addingTimeInterval(Double($0 * 60)) }
+        check(times.map { cycle.timeFraction(.used,at:$0) } == [0,0.25,0.5,0.75],"elapsed marker moves right")
+        check(times.map { cycle.timeFraction(.remaining,at:$0) } == [1,0.75,0.5,0.25],"remaining marker moves left")
+        for mode in QuotaMode.allCases {
+            check(first.summary?.timeFraction(mode,at:now) == 0.5,"weekly midpoint")
+            check(first.summary?.timeFraction(mode,at:end) == nil && first.summary?.countdown(at:end) == "等待更新","crossing reset")
+            check(cycle.timeFraction(mode,at:now.addingTimeInterval(-1)) == nil,"outside known cycle")
+        }
         check(first.summary?.countdown(at:now) == "3 天 12 小时后重置","calendar units")
         let data: Object = ["primary":session,"secondary":week]
         let both = Parse.codex(account:["planType":"plus","email":"two@example.invalid"],limits:["rateLimits":data])
         check(both.plan == "Plus" && both.windows.map(\.minutes) == [300,10080],"plus with two periods")
         check(both.summary?.used == 77,"weekly menu priority")
-        check(both.windows[0].elapsed(at:now) == nil && both.windows[0].countdown(at:now) == nil,"no reset")
+        check(QuotaMode.allCases.allSatisfy { both.windows[0].timeFraction($0,at:now) == nil } && both.windows[0].countdown(at:now) == nil,"no reset")
         let more = Parse.codex(account:["planType":"plus"],limits:["rateLimits":raw,
             "rateLimitsByLimitId":["codex":data, "spark":["limitName":"Spark","primary":["usedPercent":55,"windowDurationMins":90]]]])
         check(more.windows.map(\.group) == ["","","Spark"],"provider-specific groups")
         check(more.windows.last?.period == "90 分钟","nonstandard period")
         let fresh = Parse.codex(account:["planType":"Business X"],limits:["rateLimits":["primary":["usedPercent":0,"resetsAt":end.timeIntervalSince1970]]])
-        check(fresh.plan == "Business X" && fresh.windows.first?.elapsed(at:now) == nil,"new plan and unspecified period")
+        check(fresh.plan == "Business X" && QuotaMode.allCases.allSatisfy { fresh.windows.first?.timeFraction($0,at:now) == nil },"new plan and unspecified period")
         check(fresh.windows.first?.countdown(at:now) != nil, "known reset independent of duration")
         check(Parse.codex(account:[:],limits:[:]).issue == .badData,"empty data must not mean zero")
         check(planName("unknown") == nil && planName("pro_lite") == "Pro Lite","optional plan")

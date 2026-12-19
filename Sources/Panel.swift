@@ -115,15 +115,14 @@ struct PanelView: View {
     private func bar(_ w: Window, percent:Double, color:Color) -> some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let elapsed = w.elapsed(at:model.now)
-            let x = max(1,min(width-1,((width * CGFloat(elapsed ?? 0))*2).rounded(.down)/2+0.25))
             VStack(spacing:4) {
                 Capsule().fill(ink.opacity(dark ? 0.22 : 0.105)).frame(width:width,height:6)
                     .overlay(alignment:.leading) {
                         Capsule().fill(color).frame(width:width * CGFloat(percent) / 100)
                     }
                     .overlay(alignment:.leading) {
-                        if elapsed != nil {
+                        if let fraction = w.timeFraction(mode,at:model.now) {
+                            let x = max(1,min(width-1,(width * CGFloat(fraction) * 2).rounded(.down)/2+0.25))
                             Capsule().fill(dark ? .white : Color(rgb:0x333651)).frame(width:1.5,height:18)
                                 .offset(x:x - 0.75)
                         }
