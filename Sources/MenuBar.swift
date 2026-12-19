@@ -83,7 +83,8 @@ struct MenuEntry {
 
     func detail(at now: Date, mode:QuotaMode) -> String {
         let amount = window.map { mode.title + " " + $0.value(mode) } ?? "未读到额度"
-        return [name,period,amount,window?.countdown(at:now)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
+        return [name,period,amount,window?.countdown(at:now),window?.resetStamp(at:now)]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
     }
 
     func timer(at now: Date) -> String? {

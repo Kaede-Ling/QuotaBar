@@ -110,6 +110,17 @@ struct Window: Sendable {
         return 1 - left / length
     }
 
+    func resetStamp(at now:Date, zone:TimeZone = .autoupdatingCurrent) -> String? {
+        guard let reset, reset > now else { return nil }
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = zone
+        let sameYear = calendar.isDate(reset,equalTo:now,toGranularity:.year)
+        let year = sameYear ? "" : "\(calendar.component(.year,from:reset))年"
+        return year + reset.formatted(.verbatim(
+            "\(month:.defaultDigits)月\(day:.defaultDigits)日 \(weekday:.abbreviated) \(hour:.twoDigits(clock:.twentyFourHour,hourCycle:.zeroBased)):\(minute:.twoDigits)",
+            locale:Locale(identifier:"zh_CN"),timeZone:zone,calendar:calendar))
+    }
+
     func countdown(at now: Date) -> String? {
         guard let reset else { return nil }
         let seconds = reset.timeIntervalSince(now)

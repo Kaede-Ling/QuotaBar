@@ -97,13 +97,27 @@ struct PanelView: View {
         }.fixedSize()
     }
 
+    @ViewBuilder private func resetLine(_ w:Window) -> some View {
+        if let countdown = w.countdown(at:model.now) {
+            HStack(alignment:.firstTextBaseline,spacing:6) {
+                Text(countdown)
+                Spacer(minLength:0)
+                if let stamp = w.resetStamp(at:model.now) {
+                    Text(verbatim:stamp).accessibilityLabel("重置时间 " + stamp)
+                }
+            }
+            .font(.system(size:12,weight:.medium)).monospacedDigit().foregroundStyle(muted)
+            .lineLimit(1).minimumScaleFactor(0.85)
+            .accessibilityElement(children:.combine)
+        }
+    }
+
     private func bar(_ w: Window, percent:Double, color:Color) -> some View {
         GeometryReader { geo in
             let width = geo.size.width
             let elapsed = w.elapsed(at:model.now)
             let x = max(1,min(width-1,((width * CGFloat(elapsed ?? 0))*2).rounded(.down)/2+0.25))
-            let center = elapsed != nil ? max(68,min(width-68,x)) : width/2
-            ZStack(alignment:.topLeading) {
+            VStack(spacing:4) {
                 Capsule().fill(ink.opacity(dark ? 0.22 : 0.105)).frame(width:width,height:6)
                     .overlay(alignment:.leading) {
                         Capsule().fill(color).frame(width:width * CGFloat(percent) / 100)
@@ -113,14 +127,11 @@ struct PanelView: View {
                             Capsule().fill(dark ? .white : Color(rgb:0x333651)).frame(width:1.5,height:18)
                                 .offset(x:x - 0.75)
                         }
-                    }.offset(y:6)
-                if let text = w.countdown(at:model.now) {
-                    Text(text).font(.system(size:12,weight:.medium)).foregroundStyle(muted)
-                        .monospacedDigit().fixedSize().position(x:center,y:32)
-                }
+                    }.frame(height:18)
+                resetLine(w)
             }
         }.frame(height:w.reset == nil ? 18 : 43)
-        .help(w.reset.map { "重置时间 " + $0.formatted(date:.abbreviated,time:.shortened) } ?? w.period)
+        .help(w.reset.flatMap { $0 > model.now ? "重置时间 " + $0.formatted(date:.abbreviated,time:.shortened) : nil } ?? w.period)
     }
 
     private func accountName(_ slot:Monitor.Slot) -> some View {
@@ -198,7 +209,7 @@ struct PanelView: View {
                 value(w,widest:widest)
             }.lineLimit(1).minimumScaleFactor(0.88).frame(height:21)
             if let used = w.used, let percent = w.percent(mode) { bar(w,percent:percent,color:accent(used)) }
-            else if let label = w.countdown(at:model.now) { Text(label).foregroundStyle(muted) }
+            else { resetLine(w) }
         }.frame(height:Self.rowHeight(w))
             .accessibilityElement(children:codex && first ? .contain : .combine)
     }
