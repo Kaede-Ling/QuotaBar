@@ -10,7 +10,11 @@ private final class Child {
     init(_ provider: Provider, args: [String], home: URL? = nil, seconds: Int = 30, terminal: FileHandle? = nil) throws {
         let fm = FileManager.default
         let user = fm.homeDirectoryForCurrentUser.path
-        let paths = [user + "/.local/bin","/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]
+        var paths = [user + "/.local/bin","/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]
+        if provider == .codex {
+            paths += ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
+                      "/Applications/Codex.app/Contents/Resources"]
+        }
         guard let path = paths.map({ $0 + "/" + provider.tool }).first(where: fm.isExecutableFile) else { throw ReadIssue.missing }
         let task = self.task
         task.executableURL = URL(fileURLWithPath: path)
@@ -109,7 +113,9 @@ enum Clients {
 
     static func configured(_ service:Provider, _ settings:UserDefaults = .standard) -> [Int] {
         let connected = settings.array(forKey:service.accountsKey) as? [Int] ?? []
-        return [0] + Set(connected.filter { $0 > 0 && $0 < Int.max }).sorted()
+        let profiles = Set(connected.filter { $0 > 0 && $0 < Int.max }).sorted()
+        // Keep the existing isolated profile IDs. Slot zero belongs to the global CLI.
+        return service == .codex ? profiles : [0] + profiles
     }
 
     static func connect(_ provider:Provider, at home:URL, open:@escaping @Sendable (URL) -> Void) throws -> Reading {
@@ -122,7 +128,7 @@ enum Clients {
         return try provider == .claude ? claude(at:home) : antigravity(at:home)
     }
 
-    static func codex(at location: URL?, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
+    static func codex(at location: URL?, identityOnly: Bool = false, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
         let client = try Child(.codex, args:["app-server","--listen","stdio://"], home:location, seconds: login == nil ? 30 : 300)
         defer { client.stop() }
         _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":"1.1"]])
@@ -139,6 +145,7 @@ enum Clients {
         let auth = try client.request(3,"account/read",params:["refreshToken":false])
         guard let acct = auth["account"] as? Object else { throw ReadIssue.signedOut }
         guard (acct["type"] as? String)?.lowercased().hasPrefix("chatgpt") == true else { throw ReadIssue.unsupported }
+        if identityOnly { return Parse.codex(account:acct,limits:[:]) }
         do {
             let limits = try client.request(4,"account/rateLimits/read")
             return Parse.codex(account:acct,limits:limits)
