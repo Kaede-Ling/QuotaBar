@@ -8,7 +8,26 @@ import SwiftUI
         checks += 1
     }
 
+    static func checkCodexIcon() {
+        // The outline has half-turn symmetry. Exclude the terminal prompt in the center.
+        for dark in [false,true] {
+            let icon = ServiceIcons.image(.codex,dark:dark)
+            let pixels = NSBitmapImageRep(data:icon.tiffRepresentation!)!
+            let n = pixels.pixelsWide, center = CGFloat(n-1)/2
+            var area:CGFloat = 0, difference:CGFloat = 0
+            for x in 0..<n {
+                for y in 0..<n where hypot(CGFloat(x)-center,CGFloat(y)-center) > CGFloat(n)*0.26 {
+                    let alpha = pixels.colorAt(x:x,y:y)!.alphaComponent
+                    area += alpha
+                    difference += abs(alpha - pixels.colorAt(x:n-1-x,y:n-1-y)!.alphaComponent)
+                }
+            }
+            check(area > 0 && difference < area * 0.05,"centered Codex outline")
+        }
+    }
+
     static func main() async throws {
+        checkCodexIcon()
         let now = try Date("2026-12-19T11:45:00Z", strategy:.iso8601)
         let end = now.addingTimeInterval(302400)
         let week: Object = ["usedPercent":77,"windowDurationMins":10080,"resetsAt":end.timeIntervalSince1970]
@@ -127,7 +146,7 @@ import SwiftUI
             check(profiles.slots.last?.title == "账号 10" && profiles.addIndex == 11,"add accounts beyond ten for \(service)")
             check(PanelView(model:profiles).height == 614,"long lists scroll for \(service)")
             let last = Monitor.Slot(service,10)
-            check(profiles.menuRows.contains { $0.slot == last && $0.title.contains("账号 10") },"menu distinguishes \(service) accounts")
+            check(profiles.menuRows.contains { $0.slot == last && $0.label.title == service.rawValue + " #10" },"menu distinguishes \(service) accounts")
             profiles.accounts[service]?.append(11)
             let duplicate = Monitor.Slot(service,11)
             profiles.accept(duplicate,profiles.readings[Monitor.Slot(service)]!)
@@ -162,7 +181,7 @@ import SwiftUI
         names.rename(main,to:"  个人  ")
         names.rename(other,to:"工作")
         check(names.nickname(main) == "个人" && names.nickname(other) == "工作","different account names")
-        check(names.menuRows.first?.title == "Codex · 个人" && names.entries[1].nickname == "工作","names in settings and status bar")
+        check(names.menuRows.map(\.title) == ["Codex · 个人 #1","Codex · 工作 #2"] && names.entries[1].nickname == "工作","names in settings and status bar")
         check(names.menuDetails(names.entries).joined().contains("工作") && !names.menuDetails(names.entries).joined().contains("@"),"email stays out of menu tooltips")
         let storedNames = isolated.dictionary(forKey:"accountNicknames") ?? [:]
         check(storedNames.count == 2 && !storedNames.keys.contains(where: { $0.contains("@") }),"preferences do not store email keys")
@@ -226,6 +245,10 @@ import SwiftUI
         bar.accept(.init(.agy),ag.identifying(.agy,email:address))
         check(bar.entries.map { $0.window?.minutes } == [10080,300,10080,nil,300,10080,300,10080],"default periods for each provider")
         check(bar.menuRows.count == 7,"per account, provider and quota group")
+        bar.rename(.init(.agy),to:"个人")
+        check(bar.menuRows.filter { $0.slot.provider == .agy }.map(\.label.title) == ["Antigravity · 个人","Antigravity · 个人"],"two groups are still one account")
+        check(bar.menuRows.filter { $0.slot.provider == .claude }.allSatisfy { $0.label.title == "Claude Code" },"single unnamed account needs no number")
+        check(bar.menuDetails(bar.entries).filter { !$0.hasPrefix("Codex") }.allSatisfy { !$0.contains("#") },"single account tooltips omit the number")
         let pinWeek = MenuPreferences.Pin(first.summary!)
         let pinSession = MenuPreferences.Pin(both.windows[0])
         bar.togglePin(pinWeek,for:other)
@@ -250,7 +273,7 @@ import SwiftUI
         check(Monitor(defaults:menu).preferences == bar.preferences,"preferences survive restart")
         let entries = bar.entries
         check(entries[0].timer(at:now) == "3d12h" && entries[1].timer(at:now) == nil,"reset and unknown reset")
-        check(entries[0].detail(at:now,mode:.used).contains("Codex #1") && entries.last!.detail(at:now,mode:.used).contains("Gemini"),"full menu tooltip")
+        check(bar.menuDetails(entries)[0].contains("Codex #1") && bar.menuDetails(entries).last!.contains("Gemini"),"full menu tooltip")
         let num = MenuArtwork.image([entries[1]],.init(style:.number),at:now)
         let ring = MenuArtwork.image([entries[1]],.init(style:.ring),at:now)
         let combined = MenuArtwork.image([entries[1]],.init(style:.both),at:now)
@@ -302,6 +325,8 @@ import SwiftUI
         let accounts = MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)
         check(accounts.parts.contains { if case .split(2,32,77) = $0.0 { return true }; return false } &&
               accounts.parts.filter { if case .icon = $0.0 { return true }; return false }.count == 1,"one service icon and distinct account numbers")
+        duo.accounts = [.codex:[1,4]]
+        check(duo.menuRows.count == 1 && duo.menuRows.first?.title == "Codex","hidden duplicates do not introduce a number")
         let sameNames = [1,2,100].map { MenuEntry(slot:.init(.codex,$0),group:"",nickname:"工作",period:"每周",window:first.summary) }
         for style in MenuPreferences.Style.allCases {
             let layout = MenuArtwork.layout(sameNames,.init(style:style,showNames:true),at:now)

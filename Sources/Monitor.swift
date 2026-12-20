@@ -93,10 +93,11 @@ import SwiftUI
     }
 
     func menuDetails(_ items:[MenuEntry]) -> [String] {
+        let numbered = numberedServices
         let usage = MenuArtwork.groups(items).flatMap { group in
             group.enumerated().map { index, item in
                 let arc = group.count == 2 && preferences.style != .number ? (index == 0 ? "上弧" : "下弧") : nil
-                return item.detail(at:now,mode:preferences.mode,arc:arc)
+                return item.detail(at:now,mode:preferences.mode,numbered:numbered.contains(item.slot.provider),arc:arc)
             }
         }
         guard preferences.forecast else { return usage }

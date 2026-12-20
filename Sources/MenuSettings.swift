@@ -77,14 +77,17 @@ struct MenuSettings: View {
 
     private func source(_ row: MenuRow) -> some View {
         HStack(spacing:4) {
-            if row.nickname != nil {
-                Text("#\(row.slot.index)").font(.system(size:11.5,weight:.medium)).foregroundStyle(muted)
-            }
             VStack(alignment:.leading,spacing:0) {
+                HStack(alignment:.firstTextBaseline,spacing:6) {
+                    Text(verbatim:row.label.name)
+                    if let number = row.label.number {
+                        Text(verbatim:number).font(.system(size:11.5,weight:.medium))
+                            .foregroundStyle(ink.opacity(0.65)).fixedSize()
+                    }
+                }
                 if !row.group.isEmpty {
-                    Text(row.slot.name(group:"",nickname:row.nickname))
-                    Text(row.group).font(.system(size:11.5)).foregroundStyle(muted)
-                } else { Text(row.title) }
+                    Text(verbatim:row.group).font(.system(size:11.5)).foregroundStyle(muted)
+                }
             }.lineLimit(1).minimumScaleFactor(0.86).help(row.title)
             Spacer(minLength:0)
             if row.periods.isEmpty {

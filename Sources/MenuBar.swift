@@ -79,9 +79,10 @@ struct MenuEntry {
         period == "每周" ? "周" : period.replacingOccurrences(of:" 小时",with:"h")
     }
 
-    func detail(at now: Date, mode:QuotaMode, arc:String? = nil) -> String {
+    func detail(at now: Date, mode:QuotaMode, numbered:Bool, arc:String? = nil) -> String {
         let amount = window.map { mode.title + " " + $0.value(mode) } ?? "未读到额度"
-        return [slot.provider.rawValue + " #" + String(slot.index),nickname,group,arc,period,amount,window?.countdown(at:now),window?.resetStamp(at:now)]
+        let label = slot.menuLabel(nickname,numbered:numbered)
+        return [label.title,group,arc,period,amount,window?.countdown(at:now),window?.resetStamp(at:now)]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
     }
 
@@ -102,23 +103,35 @@ struct MenuEntry {
 extension Monitor.Slot {
     var preferenceKey: String { "\(provider.tool).\(index)" }
 
-    func name(group: String, nickname:String?) -> String {
-        [provider.rawValue,nickname ?? title,group].filter { !$0.isEmpty }.joined(separator:" · ")
+    func menuLabel(_ nickname:String?,numbered:Bool) -> MenuAccountLabel {
+        let name = nickname.map { provider.rawValue + " · " + $0 } ?? provider.rawValue
+        return MenuAccountLabel(name:name,number:numbered ? "#\(index)" : nil)
     }
+}
+
+struct MenuAccountLabel {
+    let name: String
+    let number: String?
+    var title: String { [name,number].compactMap { $0 }.joined(separator:" ") }
 }
 
 struct MenuRow: Identifiable {
     let slot: Monitor.Slot
-    let nickname: String?
+    let label: MenuAccountLabel
     let group: String
     let periods: [String]
     var id: String { slot.preferenceKey + ":" + group }
-    var title: String { slot.name(group:group,nickname:nickname) }
+    var title: String { group.isEmpty ? label.title : label.title + " · " + group }
 }
 
 extension Monitor {
-    var menuSlots: [Slot] {
-        Provider.allCases.flatMap { service in indices(service).map { Slot(service,$0) } }
+    private var menuSlots: [Slot] {
+        Provider.allCases.flatMap { service in indices(service).map { Slot(service,$0) } }.filter { !duplicate($0) }
+    }
+
+    // Count accounts before splitting them into model groups or quota periods.
+    var numberedServices: Set<Provider> {
+        Set(Dictionary(grouping:menuSlots,by:\.provider).filter { $0.value.count > 1 }.keys)
     }
 
     func pins(for slot: Slot) -> Set<MenuPreferences.Pin> {
@@ -150,21 +163,20 @@ extension Monitor {
     }
 
     var menuRows: [MenuRow] {
-        menuSlots.flatMap { slot -> [MenuRow] in
-            guard !duplicate(slot) else { return [] }
+        let numbered = numberedServices
+        return menuSlots.flatMap { slot -> [MenuRow] in
             let options = choices(for:slot)
             let names = options.reduce(into:[String]()) { if !$0.contains($1.group) { $0.append($1.group) } }
-            let alias = nickname(slot)
-            if names.isEmpty { return [MenuRow(slot:slot,nickname:alias,group:"",periods:[])] }
+            let label = slot.menuLabel(nickname(slot),numbered:numbered.contains(slot.provider))
+            if names.isEmpty { return [MenuRow(slot:slot,label:label,group:"",periods:[])] }
             return names.map { group in
-                MenuRow(slot:slot,nickname:alias,group:group,periods:options.filter { $0.group == group }.map(\.period))
+                MenuRow(slot:slot,label:label,group:group,periods:options.filter { $0.group == group }.map(\.period))
             }
         }
     }
 
     var entries: [MenuEntry] {
         menuSlots.flatMap { slot -> [MenuEntry] in
-            guard !duplicate(slot) else { return [] }
             let selected = pins(for:slot)
             let alias = nickname(slot)
             if preferences.selected[slot.preferenceKey] == nil && selected.isEmpty && readings[slot]?.issue != nil {
