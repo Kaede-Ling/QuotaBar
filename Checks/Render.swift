@@ -35,85 +35,125 @@ struct Wallpaper: View {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let live = Provider.allCases.map { p -> Monitor in
-            let m = Monitor()
-            let reading = Clients.load(p)
-            guard !reading.windows.isEmpty else { fatalError("查询失败 \(p)") }
-            print(p.rawValue, reading.plan ?? "—",reading.windows.count)
-            m.accounts[p] = [0]
-            m.selected = p
-            m.accept(.init(p),reading)
+        // Never access installed profiles or include personal data in published previews.
+        var domains = [String]()
+        let now = Calendar.current.date(from:DateComponents(year:2026,month:12,day:20,hour:3,minute:10))!
+        func preview(_ service:Provider = .codex, guide:Bool = false, upgrade:Bool = false) -> Monitor {
+            let domain = "QuotaBar.Preview." + UUID().uuidString
+            domains.append(domain)
+            let prefs = UserDefaults(suiteName:domain)!
+            prefs.set(upgrade,forKey:"showUpgradeNotice")
+            prefs.set(!guide,forKey:"timeHintSeen")
+            let m = Monitor(defaults:prefs)
+            m.preferences.mode = .remaining
+            m.selected = service
             return m
         }
-        let example = Monitor()
-        example.accounts[.codex] = [0,1,2]
-        for (idx,item) in ["Pro Lite","Plus","Pro"].enumerated() {
-            let data = Window(minutes:Window.week, used:[77,32,9][idx],reset:Date().addingTimeInterval([122,58,148][idx]*3600))!
-            example.accept(.init(.codex,idx), Reading(plan:item,windows:[data]))
+        func quota(_ mins:Int,_ remaining:Double,_ reset:Int,group:String = "") -> Window {
+            Window(group,minutes:mins,used:100-remaining,reset:now.addingTimeInterval(Double(reset)*60))!
         }
-        let settings = Monitor(defaults: UserDefaults(suiteName:"QuotaBar.Preview." + UUID().uuidString)!)
-        for m in live {
-            settings.accept(.init(m.selected),m.readings[.init(m.selected)]!)
+        func add(_ m:Monitor,_ provider:Provider,_ name:String,_ plan:String,_ windows:[Window]) {
+            let n = m.indices(provider).count+1
+            let slot = Monitor.Slot(provider,n)
+            m.accounts[provider,default:[]].append(n)
+            m.accept(slot,Reading(plan:plan,windows:windows).identifying(provider,email:"user\(n)@example.invalid"))
+            m.rename(slot,to:name)
+            m.updated[slot] = now
+            m.now = now
+        }
+        let weekly = preview()
+        for (i,name) in ["个人","工作","备用"].enumerated() {
+            add(weekly,.codex,name,"Pro Lite",[quota(Window.week,[82,100,99][i],[9884,9909,9571][i])])
+        }
+        let guide = preview(guide:true), regular = preview(), settings = preview()
+        for m in [guide,regular,settings] {
+            add(m,.codex,"个人","Plus",[quota(300,18,93),quota(Window.week,83,6947)])
+            add(m,.codex,"工作","Plus",[quota(300,100,298),quota(Window.week,96,9768)])
+        }
+        let claude = preview(.claude), agy = preview(.agy)
+        for m in [claude,settings] {
+            add(m,.claude,"工作","Max",[quota(300,60,148),quota(Window.week,94,8789)])
+        }
+        for m in [agy,settings] {
+            add(m,.agy,"个人","Google AI Pro",[
+                quota(300,92,245,group:"Gemini"),quota(Window.week,82,8213,group:"Gemini"),
+                quota(300,46,133,group:"Claude / GPT"),quota(Window.week,68,5657,group:"Claude / GPT")])
         }
         settings.showingSettings = true
-        if let window = settings.readings[.init(.claude)]?.windows.first(where:{ $0.minutes == Window.week }) {
-            settings.togglePin(.init(window),for:.init(.claude))
+        let fresh = preview(), upgrade = preview(upgrade:true), paused = preview(.claude)
+        add(paused,.claude,"工作","Max",[quota(300,60,154)])
+        paused.accept(.init(.claude),.failed(.signedOut))
+        let migrated = preview(upgrade:true)
+        for (i,name) in ["个人","工作"].enumerated() {
+            add(migrated,.codex,name,"Pro Lite",[quota(Window.week,[82,100][i],[9884,9909][i])])
         }
-        settings.preferences.showNames = true
-        settings.preferences.showLabel = false
-        settings.preferences.showTimer = true
-        if CommandLine.arguments.count > 2 {
-            let dir = URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true)
-            for m in live {
-                let url = dir.appending(path:m.selected.resetSlug + ".json")
-                let snapshot = try! ResetFeed.decode(Data(contentsOf:url))
-                print(m.selected.rawValue,"events",snapshot.events.count)
-                m.resets[m.selected] = ResetCache(feed:snapshot)
-                settings.resets[m.selected] = ResetCache(feed:snapshot)
-            }
+        migrated.preferences = .init(style:.both,mode:.remaining,selected:["codex.1":[],"codex.2":[]])
+        let beginning = preview(guide:true), ending = preview(guide:true)
+        for m in [beginning,ending] {
+            add(m,.codex,"个人","Pro Lite",[quota(Window.week,99,10079)])
         }
-        let installed = Monitor(defaults:UserDefaults(suiteName:"local.kaede.QuotaBar")!)
-        installed.showingSettings = true
-        installed.accounts = [:]
-        for m in live {
-            installed.accept(.init(m.selected),m.readings[.init(m.selected)]!)
-            if let state = installed.resets[m.selected] {
-                m.resets[m.selected] = state
-            }
-        }
+        beginning.preferences.mode = .used
+        let missing = preview(.agy)
+        missing.missingTool.insert(.agy)
         let dest = URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)
         Task { @MainActor in
             do {
+                try await capture([guide,regular],themes:[.light],name:"Guide",to:dest)
+                try await capture([regular,weekly],themes:[.light],name:"Accounts",to:dest)
+                try await capture([regular],themes:[.light],name:"Menu",to:dest)
+                try await capture([fresh,upgrade],themes:[.light],name:"Add",to:dest)
+                try await capture([migrated],themes:[.light],name:"Upgrade",to:dest)
+                try await capture([beginning,ending],themes:[.light],name:"Edges",to:dest)
+                try await capture([paused,missing],themes:[.light],name:"Login",to:dest)
+                try await capture([claude,agy],themes:[.dark],name:"Services",to:dest)
                 try await capture([settings],themes:[.light,.dark],name:"Menu-Settings",to:dest)
-                try await capture([live[0],installed],themes:[.light],name:"Reset-Preview",to:dest)
-                try await capture([live[0],installed],themes:[.dark],name:"Reset-Preview-Dark",to:dest)
-                try await capture(live, themes:[.light],name:"Live",to:dest)
-                try await capture(live, themes:[.dark],name:"Live-Dark",to:dest)
-                try await capture([example],themes:[.light,.dark],name:"Mixed-Plans",to:dest)
+                guide.preferences.mode = .used
+                try await capture([guide],themes:[.dark],name:"Used",to:dest)
+                if CommandLine.arguments.count > 2 {
+                    let dir = URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true)
+                    for m in [regular,claude,agy] {
+                        let url = dir.appending(path:m.selected.resetSlug + ".json")
+                        let snapshot = try ResetFeed.decode(Data(contentsOf:url))
+                        m.now = Date()
+                        m.resets[m.selected] = ResetCache(feed:snapshot)
+                    }
+                    try await capture([regular,claude,agy],themes:[.light],name:"Reset-Preview",to:dest)
+                }
             } catch { print(error); exit(1) }
+            for domain in domains { UserDefaults.standard.removePersistentDomain(forName:domain) }
             exit(0)
         }
         app.run()
     }
 
+    static func column(_ m:Monitor,theme:ColorScheme) -> some View {
+        let image = MenuArtwork.image(m.entries,m.preferences,at:m.now,forecast:m.menuForecast)
+        return VStack(spacing:8) {
+            Image(nsImage:image).renderingMode(.template).foregroundStyle(.white)
+                .frame(maxWidth:.infinity).frame(height:28).background(Color.black.opacity(0.14))
+            PanelView(model:m)
+                .environment(\.colorScheme,theme)
+                .shadow(color:.black.opacity(0.18),radius:9,y:3)
+            Spacer(minLength:0)
+        }
+    }
+
     static func capture(_ models:[Monitor], themes:[ColorScheme],name:String,to dir:URL) async throws {
         let width = (PanelView.width+36)*CGFloat(models.count*themes.count)
-        let height = models.map { PanelView(model:$0).height }.max()!+48
+        let height = models.map { PanelView(model:$0).height }.max()!+56
         let box = NSRect(x:0,y:0,width:width,height:height)
         let win = NSWindow(contentRect:box,styleMask:.borderless,backing:.buffered,defer:false)
         win.hasShadow = false
         win.ignoresMouseEvents = true
         win.isReleasedWhenClosed = false
         win.appearance = NSAppearance(named:.aqua)
-        let scene = HStack(alignment:.center,spacing:0) {
+        let scene = HStack(alignment:.top,spacing:0) {
             ForEach(themes,id:\.self) { theme in
                 ForEach(models.indices,id:\.self) { i in
-                    PanelView(model:models[i])
-                        .environment(\.colorScheme,theme)
-                        .padding(.horizontal,18)
+                    column(models[i],theme:theme)
                 }
             }
-        }.frame(width:width,height:height).background(Wallpaper()).clipped()
+        }.frame(width:width,height:height).background(Wallpaper().overlay(Color(rgb:0x677fa0).opacity(0.73))).clipped()
         let view = NSHostingView(rootView:scene)
         win.contentView = view
         win.center()

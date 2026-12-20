@@ -42,10 +42,14 @@ extension Verify {
         check(cache.next == now.addingTimeInterval(3600) && cache.feed != nil,"rate limit and retain cache")
         cache.accept(.updated(.init(schemaVersion:1,events:[],monitor:nil,checkedAt:now),"v3"),at:now)
         check(cache.notices(for:.codex,at:now).isEmpty,"withdrawn event disappears")
-        let model = Monitor()
+        let suite = "QuotaBar.ResetTests." + UUID().uuidString
+        let settings = UserDefaults(suiteName:suite)!
+        defer { settings.removePersistentDomain(forName:suite) }
+        let model = Monitor(defaults:settings)
+        model.accounts[.codex] = [1]
         model.resets = [.codex:ResetCache(feed:feed)]
         model.now = now
-        model.accept(.init(.codex),Reading(plan:"Pro",windows:[Window(minutes:Window.week,used:68,reset:now.addingTimeInterval(212400))!]))
+        model.accept(.init(.codex),Reading(plan:"Pro",windows:[Window(minutes:Window.week,used:68,reset:now.addingTimeInterval(212400))!]).identifying(.codex,email:"test@example.invalid"))
         model.now = now
         check(model.activeNotices.count == 1 && model.visibleWindows(.init(.codex)).first?.used == 68 && model.visibleWindows(.init(.codex)).first?.reset == now.addingTimeInterval(212400),"public news separate from account")
         model.selected = .claude

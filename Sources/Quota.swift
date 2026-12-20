@@ -26,11 +26,13 @@ enum Provider: String, CaseIterable, Sendable {
 }
 
 enum ReadIssue: Error {
-    case signedOut, unsupported, badData, unavailable, missing, timeout
+    case signedOut, unsupported, badData, unavailable, missing, timeout, wrongAccount, unidentified
 
     func message(for service: Provider) -> String {
         switch self {
-        case .signedOut: return "请登录 \(service.rawValue)"
+        case .signedOut: return "更新已暂停"
+        case .unidentified: return "无法确认账号身份"
+        case .wrongAccount: return "请登录原账号"
         case .unsupported: return "当前登录方式不提供订阅额度"
         case .badData: return "未读到可用的额度数据"
         case .unavailable: return "暂时无法查询，请稍后刷新"

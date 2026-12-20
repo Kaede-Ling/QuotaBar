@@ -77,15 +77,18 @@ struct MenuSettings: View {
 
     private func source(_ row: MenuRow) -> some View {
         HStack(spacing:4) {
+            if row.nickname != nil {
+                Text("#\(row.slot.index)").font(.system(size:11.5,weight:.medium)).foregroundStyle(muted)
+            }
             VStack(alignment:.leading,spacing:0) {
-                if row.nickname != nil && !row.group.isEmpty {
-                    Text(row.slot.name(group:"",compact:false,nickname:row.nickname))
+                if !row.group.isEmpty {
+                    Text(row.slot.name(group:"",nickname:row.nickname))
                     Text(row.group).font(.system(size:11.5)).foregroundStyle(muted)
                 } else { Text(row.title) }
             }.lineLimit(1).minimumScaleFactor(0.86).help(row.title)
             Spacer(minLength:0)
             if row.periods.isEmpty {
-                Text(model.duplicate(row.slot) ? "账号重复" : model.busy.contains(row.slot) ? "查询中" : "暂无读数")
+                Text(model.busy.contains(row.slot) ? "查询中" : "暂无读数")
                     .font(.system(size:12)).foregroundStyle(muted)
             } else {
                 VStack(alignment:.trailing,spacing:0) {
@@ -124,8 +127,8 @@ struct MenuSettings: View {
             HStack(spacing:0) {
                 Toggle("显示“" + model.preferences.mode.title + "”",isOn:$model.preferences.showLabel)
                 Spacer()
-                Toggle("单项也标注",isOn:$model.preferences.showNames)
-                    .help("多项额度自动标注来源和周期。勾选后，只有一项时也显示标签。")
+                Toggle("显示称呼",isOn:$model.preferences.showNames)
+                    .help("在菜单栏的账号编号旁显示称呼。")
                 Spacer()
                 Toggle("重置倒计时",isOn:$model.preferences.showTimer)
             }.toggleStyle(.checkbox).frame(height:48)

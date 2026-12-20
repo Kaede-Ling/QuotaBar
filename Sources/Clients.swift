@@ -7,7 +7,7 @@ private final class Child {
     private let output = Pipe()
     private var pending = Data()
 
-    init(_ provider: Provider, args: [String], home: URL? = nil, seconds: Int = 30, terminal: FileHandle? = nil) throws {
+    init(_ provider: Provider, args: [String], home: URL, seconds: Int = 30, terminal: FileHandle? = nil) throws {
         let fm = FileManager.default
         let user = fm.homeDirectoryForCurrentUser.path
         let paths = [user + "/.local/bin","/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]
@@ -20,8 +20,7 @@ private final class Child {
         env["PATH"] = paths.joined(separator: ":")
         env["LANG"] = "en_US.UTF-8"
         env["TERM"] = terminal == nil ? "dumb" : "xterm-256color"
-        let key = provider.profileVariable
-        env[key] = home?.path ?? inherited[key]
+        env[provider.profileVariable] = home.path
         task.environment = env
         task.currentDirectoryURL = fm.temporaryDirectory
         task.standardError = terminal ?? .nullDevice
@@ -54,7 +53,7 @@ private final class Child {
         return result
     }
 
-    static func call(_ provider: Provider, _ args: [String], at home:URL?) throws -> Data {
+    static func call(_ provider: Provider, _ args: [String], at home:URL) throws -> Data {
         let result = try Child(provider,args:args,home:home).finish()
         guard !result.isEmpty else { throw ReadIssue.unavailable }
         return result
@@ -101,15 +100,23 @@ private final class Child {
 }
 
 enum Clients {
-    static func home(_ provider: Provider, _ index: Int) -> URL? {
-        guard index > 0 else { return nil }
+    static func home(_ provider: Provider, _ index: Int, profile:UUID? = nil) -> URL? {
+        // Existing managed directories start at 2. Keep the path and preference keys unchanged.
+        guard index > 0, index < Int.max else { return nil }
+        let name = profile?.uuidString ?? String(index+1)
         return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appending(path:"QuotaBar/\(provider.rawValue)/\(index + 1)",directoryHint:.isDirectory)
+            .appending(path:"QuotaBar/\(provider.rawValue)/\(name)",directoryHint:.isDirectory)
+    }
+
+    static func profileKey(_ provider:Provider,_ index:Int) -> String { "profile.\(provider.tool).\(index)" }
+
+    static func profile(_ provider:Provider,_ index:Int,_ settings:UserDefaults) -> UUID? {
+        settings.string(forKey:profileKey(provider,index)).flatMap(UUID.init(uuidString:))
     }
 
     static func configured(_ service:Provider, _ settings:UserDefaults = .standard) -> [Int] {
         let connected = settings.array(forKey:service.accountsKey) as? [Int] ?? []
-        return [0] + Set(connected.filter { $0 > 0 && $0 < Int.max }).sorted()
+        return Set(connected.filter { $0 > 0 && $0 < Int.max }).sorted()
     }
 
     static func connect(_ provider:Provider, at home:URL, open:@escaping @Sendable (URL) -> Void) throws -> Reading {
@@ -122,10 +129,10 @@ enum Clients {
         return try provider == .claude ? claude(at:home) : antigravity(at:home)
     }
 
-    static func codex(at location: URL?, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
+    static func codex(at location: URL, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
         let client = try Child(.codex, args:["app-server","--listen","stdio://"], home:location, seconds: login == nil ? 30 : 300)
         defer { client.stop() }
-        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":"1.1"]])
+        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.2.0"]])
         try client.send(["method":"initialized","params":[:]])
         if let login {
             let answer = try client.request(2,"account/login/start",params:["type":"chatgpt"])
@@ -150,7 +157,7 @@ enum Clients {
         }
     }
 
-    static func claude(at home:URL?) throws -> Reading {
+    static func claude(at home:URL) throws -> Reading {
         let auth = try Parse.object(Child.call(.claude, ["auth","status","--json"],at:home))
         guard auth["loggedIn"] as? Bool == true else { throw ReadIssue.signedOut }
         guard auth["authMethod"] as? String == "claude.ai" else { throw ReadIssue.unsupported }
@@ -165,7 +172,7 @@ enum Clients {
         }
     }
 
-    static func antigravity(at home:URL?) throws -> Reading {
+    static func antigravity(at home:URL) throws -> Reading {
         let status = try Child(.agy,args:["login","--status"],home:home)
         let text = try status.finish()
         guard status.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
@@ -178,7 +185,7 @@ enum Clients {
 
     // The official statusLine includes both plan_tier and quota.
     // Its command applies to this process only. No input, prompt or project is sent.
-    private static func antigravityQuota(at home:URL?) throws -> Reading {
+    private static func antigravityQuota(at home:URL) throws -> Reading {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appending(path:"QuotaBar-" + UUID().uuidString, directoryHint:.isDirectory)
         try fm.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -213,9 +220,9 @@ enum Clients {
         throw ReadIssue.unavailable
     }
 
-    static func load(_ provider: Provider, index: Int = 0) -> Reading {
+    static func load(_ provider: Provider, index: Int, profile:UUID?) -> Reading {
+        guard let location = home(provider,index,profile:profile), FileManager.default.fileExists(atPath:location.path) else { return .failed(.signedOut) }
         do {
-            let location = home(provider,index)
             switch provider {
             case .codex: return try codex(at:location)
             case .claude: return try claude(at:location)

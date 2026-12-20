@@ -1,16 +1,18 @@
 import Foundation
 @main enum Live {
     static func main() {
-        var missing = false
+        let defaults = UserDefaults(suiteName:"local.kaede.QuotaBar")!
+        var failed = false
         for p in Provider.allCases where CommandLine.arguments.count == 1 || CommandLine.arguments.contains(p.tool) {
-            let value = Clients.load(p)
-            print(p.rawValue, value.plan ?? "—", value.issue?.message(for:p) ?? "", value.windows.count)
-            let now = Date()
-            for w in value.windows {
-                print(w.group, w.period, w.value(.used), w.countdown(at:now) ?? "—", w.resetStamp(at:now) ?? "—")
+            let accounts = Clients.configured(p,defaults)
+            if accounts.isEmpty { print(p.rawValue,"skipped (no added accounts)") }
+            for index in accounts {
+                let value = Clients.load(p,index:index,profile:Clients.profile(p,index,defaults))
+                let ok = value.issue == nil && !value.windows.isEmpty && value.identity != nil
+                print(p.rawValue,"account",index,ok ? "verified" : "failed",value.windows.count,"periods")
+                if !ok { failed = true }
             }
-            if value.windows.isEmpty || value.plan == nil { missing = true }
         }
-        if missing { exit(1) }
+        if failed { exit(1) }
     }
 }

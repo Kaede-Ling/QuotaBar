@@ -25,9 +25,9 @@ struct MenuPreferences: Codable, Equatable {
         }
     }
 
-    var style: Style = .both
+    var style: Style = .ring
     var mode: QuotaMode = .used
-    var showLabel = true
+    var showLabel = false
     var showNames = false
     var showTimer = false
     var forecast = false
@@ -66,14 +66,12 @@ extension MenuPreferences {
 struct MenuEntry {
     let slot: Monitor.Slot
     let group: String
-    let source: String
     let nickname: String?
     let period: String
     let window: Window?
 
-    var name: String { slot.name(group:group,compact:false,nickname:nickname) }
     var shortAccount: String {
-        guard let nickname else { return "#\(slot.index+1)" }
+        guard let nickname else { return "#\(slot.index)" }
         return nickname.count > 5 ? String(nickname.prefix(4)) + "…" : nickname
     }
 
@@ -81,9 +79,9 @@ struct MenuEntry {
         period == "每周" ? "周" : period.replacingOccurrences(of:" 小时",with:"h")
     }
 
-    func detail(at now: Date, mode:QuotaMode) -> String {
+    func detail(at now: Date, mode:QuotaMode, arc:String? = nil) -> String {
         let amount = window.map { mode.title + " " + $0.value(mode) } ?? "未读到额度"
-        return [name,period,amount,window?.countdown(at:now),window?.resetStamp(at:now)]
+        return [slot.provider.rawValue + " #" + String(slot.index),nickname,group,arc,period,amount,window?.countdown(at:now),window?.resetStamp(at:now)]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
     }
 
@@ -104,20 +102,8 @@ struct MenuEntry {
 extension Monitor.Slot {
     var preferenceKey: String { "\(provider.tool).\(index)" }
 
-    func name(group: String, compact: Bool, nickname:String?) -> String {
-        switch provider {
-        case .codex:
-            let account = compact ? "Codex " + (nickname ?? "#\(index+1)") : "Codex · " + (nickname ?? title)
-            return group.isEmpty ? account : account + " " + group
-        case .claude, .agy:
-            let service = provider == .claude ? "Claude" : "AG"
-            let account = nickname.map { compact ? " " + $0 : " · " + $0 } ?? ""
-            if compact {
-                let groupLabel = group.replacingOccurrences(of:" / ",with:"/")
-                return service + account + (groupLabel.isEmpty ? "" : "·" + groupLabel)
-            }
-            return provider.rawValue + account + (group.isEmpty ? "" : " · " + group)
-        }
+    func name(group: String, nickname:String?) -> String {
+        [provider.rawValue,nickname ?? title,group].filter { !$0.isEmpty }.joined(separator:" · ")
     }
 }
 
@@ -127,7 +113,7 @@ struct MenuRow: Identifiable {
     let group: String
     let periods: [String]
     var id: String { slot.preferenceKey + ":" + group }
-    var title: String { slot.name(group:group,compact:false,nickname:nickname) }
+    var title: String { slot.name(group:group,nickname:nickname) }
 }
 
 extension Monitor {
@@ -135,13 +121,14 @@ extension Monitor {
         Provider.allCases.flatMap { service in indices(service).map { Slot(service,$0) } }
     }
 
-    private func menuAlias(_ slot:Slot) -> String? {
-        nickname(slot) ?? (slot.provider != .codex && indices(slot.provider).count > 1 ? slot.title : nil)
-    }
-
     func pins(for slot: Slot) -> Set<MenuPreferences.Pin> {
         if let custom = preferences.selected[slot.preferenceKey] { return custom }
-        if slot.provider == .codex, let window = readings[slot]?.summary { return [.init(window)] }
+        if let reading = readings[slot], let first = reading.windows.first(where: { $0.used != nil }) {
+            let pair = reading.windows.filter {
+                $0.group == first.group && $0.used != nil && ($0.minutes == 300 || $0.minutes == Window.week)
+            }
+            return Set((pair.isEmpty ? [first] : pair).map(MenuPreferences.Pin.init))
+        }
         return []
     }
 
@@ -164,9 +151,10 @@ extension Monitor {
 
     var menuRows: [MenuRow] {
         menuSlots.flatMap { slot -> [MenuRow] in
+            guard !duplicate(slot) else { return [] }
             let options = choices(for:slot)
             let names = options.reduce(into:[String]()) { if !$0.contains($1.group) { $0.append($1.group) } }
-            let alias = menuAlias(slot)
+            let alias = nickname(slot)
             if names.isEmpty { return [MenuRow(slot:slot,nickname:alias,group:"",periods:[])] }
             return names.map { group in
                 MenuRow(slot:slot,nickname:alias,group:group,periods:options.filter { $0.group == group }.map(\.period))
@@ -178,15 +166,13 @@ extension Monitor {
         menuSlots.flatMap { slot -> [MenuEntry] in
             guard !duplicate(slot) else { return [] }
             let selected = pins(for:slot)
-            let alias = menuAlias(slot)
-            if slot.provider == .codex && preferences.selected[slot.preferenceKey] == nil && selected.isEmpty {
-                return [MenuEntry(slot:slot,group:"",source:slot.name(group:"",compact:true,nickname:alias),nickname:alias,period:"",window:nil)]
+            let alias = nickname(slot)
+            if preferences.selected[slot.preferenceKey] == nil && selected.isEmpty && readings[slot]?.issue != nil {
+                return [MenuEntry(slot:slot,group:"",nickname:alias,period:"",window:nil)]
             }
             return choices(for:slot).filter(selected.contains).map { pin in
                 let window = visibleWindows(slot).first { $0.used != nil && MenuPreferences.Pin($0) == pin }
-                let single = slot.provider == .codex && indices(.codex).count == 1 && pin.group.isEmpty && alias == nil
-                let source = single ? "Codex" : slot.name(group:pin.group,compact:true,nickname:alias)
-                return MenuEntry(slot:slot,group:pin.group,source:source,nickname:alias,period:pin.period,window:window)
+                return MenuEntry(slot:slot,group:pin.group,nickname:alias,period:pin.period,window:window)
             }
         }
     }
@@ -195,8 +181,9 @@ extension Monitor {
 @MainActor enum MenuArtwork {
     enum Part {
         case text(String, bold: Bool, size: CGFloat = 11.5, narrow:Bool = false)
-        case ring(Double)
-        case divider
+        case icon(Provider, NSImage)
+        case ring(Int,Double?)
+        case split(Int,Double?,Double?)
 
         var attributed: NSAttributedString {
             guard case let .text(label,bold,size,narrow) = self else { return NSAttributedString(string:"") }
@@ -207,8 +194,9 @@ extension Monitor {
             return NSAttributedString(string:label,attributes:[.font:font,.foregroundColor:NSColor.black])
         }
         var width: CGFloat {
-            if case .ring = self { return 13 }
-            if case .divider = self { return 1 }
+            if case .icon(let p,_) = self { return p == .codex ? 22 : 17 }
+            if case .ring = self { return 20 }
+            if case .split = self { return 20 }
             return ceil(attributed.size().width)
         }
         func draw(at x: CGFloat) {
@@ -216,23 +204,39 @@ extension Monitor {
             case .text:
                 let text = attributed
                 text.draw(at:NSPoint(x:x,y:round((20-text.size().height)/2)))
-            case .divider:
-                NSColor.black.withAlphaComponent(0.28).setFill()
-                NSRect(x:x,y:4,width:1,height:12).fill()
-            case .ring(let percent):
-                NSColor.black.withAlphaComponent(0.30).setStroke()
-                let track = NSBezierPath(ovalIn:NSRect(x:x+1,y:4.5,width:11,height:11))
-                track.lineWidth = 2
-                track.stroke()
-                if percent > 0 {
-                    NSColor.black.setStroke()
-                    let arc = NSBezierPath()
-                    arc.appendArc(withCenter:NSPoint(x:x+6.5,y:10),radius:5.5,startAngle:90,endAngle:90-3.6*percent,clockwise:true)
-                    arc.lineWidth = 2
-                    arc.lineCapStyle = .round
-                    arc.stroke()
-                }
+            case .icon(_,let image):
+                image.draw(in:NSRect(x:x,y:(20-width)/2,width:width,height:width))
+            case .ring(let number,let percent):
+                arc(x,start:90,length:360,percent:percent)
+                drawAccount(number,x:x)
+            case .split(let number,let short,let week):
+                arc(x,start:142,length:104,percent:short)
+                arc(x,start:8,length:196,percent:week)
+                drawAccount(number,x:x)
             }
+        }
+
+        private func arc(_ x:CGFloat,start:CGFloat,length:CGFloat,percent:Double?) {
+            func stroke(_ size:CGFloat,opacity:CGFloat,dashed:Bool = false) {
+                guard size > 0 else { return }
+                NSColor.black.withAlphaComponent(opacity).setStroke()
+                let path = NSBezierPath()
+                path.appendArc(withCenter:NSPoint(x:x+10,y:10),radius:9,startAngle:start,endAngle:start-size,clockwise:true)
+                path.lineWidth = 1.8
+                path.lineCapStyle = .round
+                if dashed { path.setLineDash([0.8,3],count:2,phase:0) }
+                path.stroke()
+            }
+            stroke(length,opacity:percent == nil ? 0.55 : 0.25,dashed:percent == nil)
+            if let percent { stroke(length * percent/100,opacity:1) }
+        }
+
+        private func drawAccount(_ number:Int,x:CGFloat) {
+            guard number < 100 else { return }
+            let size:CGFloat = number < 10 ? 11.5 : 9
+            let font = NSFont.monospacedDigitSystemFont(ofSize:size,weight:.semibold)
+            let text = NSAttributedString(string:String(number),attributes:[.font:font,.foregroundColor:NSColor.black])
+            text.draw(at:NSPoint(x:x+10-text.size().width/2,y:10-text.size().height/2))
         }
     }
 
@@ -249,27 +253,27 @@ extension Monitor {
         return compact.visibleCount > regular.visibleCount ? compact : regular
     }
 
-    // Keep the account label and cycle next to the reading.
-    private static func label(_ entry:MenuEntry, after previous:MenuEntry?, compact:Bool) -> String {
-        if compact && previous?.slot == entry.slot && previous?.group == entry.group && !entry.unit.isEmpty {
-            return entry.unit
+    // Only a five-hour and a weekly reading for the same account and model share a ring.
+    static func groups(_ entries:[MenuEntry]) -> [[MenuEntry]] {
+        var result = [[MenuEntry]]()
+        var consumed = Set<Int>()
+        for (i,a) in entries.enumerated() where !consumed.contains(i) {
+            if (a.period == "5 小时" || a.period == "每周"),
+               let j = entries.indices.dropFirst(i+1).first(where: { j in
+                   let b = entries[j]
+                   return !consumed.contains(j) && a.slot == b.slot && a.group == b.group &&
+                       b.period == (a.period == "5 小时" ? "每周" : "5 小时")
+               }) {
+                consumed.insert(j)
+                result.append(a.period == "5 小时" ? [a,entries[j]] : [entries[j],a])
+            } else { result.append([a]) }
         }
-        let suffix = entry.unit.isEmpty ? "" : (compact ? " " : "·") + entry.unit
-        let shareCodex = compact && entry.slot.provider == .codex && previous?.slot.provider == .codex && entry.group.isEmpty
-        let source = shareCodex ? entry.shortAccount : entry.source
-        var name = String(source.prefix(22))
-        while !name.isEmpty && Part.text(name + "…" + suffix,bold:false,narrow:compact).width > 116 {
-            name.removeLast()
-        }
-        return name + (source == name ? "" : "…") + suffix
+        return result
     }
 
     private static func arrange(_ entries:[MenuEntry], _ prefs:MenuPreferences, at now:Date,
                                 forecast:String?, compact:Bool) -> Layout {
-        let labels = prefs.showNames || entries.count > 1
-        let sharedCycle = compact && entries.count > 1 && entries.allSatisfy {
-            $0.slot.provider == .codex && $0.group.isEmpty && !$0.unit.isEmpty && $0.unit == entries.first?.unit
-        }
+        let groups = groups(entries)
         var items = [(Part,CGFloat)]()
         var x: CGFloat = 0
         var visible = 0
@@ -278,48 +282,56 @@ extension Monitor {
             items.append((p,x))
             x += p.width
         }
-        if let forecast { add(.text(forecast,bold:false,narrow:compact),gap:0) }
-        if prefs.showLabel && !entries.isEmpty {
-            add(.text(prefs.mode.title,bold:false,narrow:compact),gap:compact ? 7 : 10)
+        func label(_ text:String,gap:CGFloat) {
+            if !text.isEmpty { add(.text(text,bold:false,narrow:compact),gap:gap) }
         }
-        for (index,entry) in entries.enumerated() {
+        if let forecast { label(forecast,gap:0) }
+        if prefs.showLabel && !entries.isEmpty { label(prefs.mode.title,gap:7) }
+        for (i,set) in groups.enumerated() {
             let start = x, n = items.count
-            var gap: CGFloat = index == 0 ? (compact ? 5 : 7) : 10
-            if labels {
-                let previous = index > 0 ? entries[index-1] : nil
-                let text: String
-                if sharedCycle {
-                    text = (index == 0 ? "Codex " + entry.unit + " " : "") + entry.shortAccount
+            let entry = set[0], slot = entry.slot
+            let previous = i == 0 ? nil : groups[i-1]
+            let sameProvider = previous?.first?.slot.provider == slot.provider
+            let sameGroup = sameProvider && previous?.first?.group == entry.group
+            let showRing = prefs.style != .number
+            let showValue = prefs.style != .ring
+            if !sameProvider {
+                add(.icon(slot.provider,ServiceIcons.image(slot.provider)),gap:compact ? 6 : 12)
+            }
+            if !sameGroup && !entry.group.isEmpty {
+                let group = entry.group.replacingOccurrences(of:" / ",with:"/")
+                label(String(group.prefix(compact ? 6 : 14)) + (group.count > (compact ? 6 : 14) ? "…" : ""),gap:4)
+            }
+            if !showRing || slot.index >= 100 { label("#\(slot.index)",gap:5) }
+            if prefs.showNames && entry.nickname != nil && !compact { label(entry.shortAccount,gap:5) }
+            if set.count == 1 && (!sameGroup || previous?.count != 1 || previous?.first?.unit != entry.unit) {
+                label(entry.unit,gap:4)
+            }
+            if showRing {
+                let value = entry.window?.percent(prefs.mode)
+                if set.count == 2 {
+                    add(.split(slot.index,value,set[1].window?.percent(prefs.mode)),gap:compact ? 3:5)
                 } else {
-                    text = label(entry,after:previous,compact:compact)
+                    add(.ring(slot.index,value),gap:compact ? 3:5)
                 }
-                if compact, let previous {
-                    if previous.slot == entry.slot && previous.group == entry.group { gap = 7 }
-                    else { add(.divider,gap:5); gap = 5 }
+            }
+            for item in set {
+                let timer = prefs.showTimer ? item.timer(at:now) : nil
+                if set.count == 2 && (showValue || timer != nil) { label(item.unit,gap:4) }
+                if showValue {
+                    add(.text(item.window?.value(prefs.mode) ?? "—",bold:true,size:compact ? 11.5:12,narrow:compact),gap:3)
                 }
-                add(.text(text,bold:false,narrow:compact),gap:gap)
-                gap = compact ? 3 : 4
+                if let timer { add(.text(timer,bold:false,size:10.5),gap:3) }
             }
-            if prefs.style != .number, let percent = entry.window?.percent(prefs.mode) {
-                add(.ring(percent),gap:gap)
-                gap = compact ? 2 : (prefs.showTimer ? 3 : 4)
-            }
-            if prefs.style != .ring || entry.window == nil {
-                add(.text(entry.window?.value(prefs.mode) ?? "—",bold:true,size:compact ? 11.5 : 12,narrow:compact),gap:gap)
-            }
-            if prefs.showTimer, let timer = entry.timer(at:now) {
-                add(.text(timer,bold:false,size:10.5),gap:4)
-            }
-            let remaining = entries.count - index
-            let suffix: Part = .text("+\(remaining - 1)",bold:true)
-            let reserve: CGFloat = remaining > 1 ? suffix.width + 8 : 0
+            let remaining = entries.count - visible - set.count
+            let reserve: CGFloat = remaining > 0 ? Part.text("+\(remaining)",bold:true).width + 8 : 0
             if x + reserve > 322 {
                 items.removeLast(items.count-n)
                 x = start
-                add(.text("+\(remaining)",bold:true),gap:8)
+                add(.text("+\(entries.count-visible)",bold:true),gap:8)
                 break
             }
-            visible += 1
+            visible += set.count
         }
         return Layout(parts:items,width:x,visibleCount:visible)
     }

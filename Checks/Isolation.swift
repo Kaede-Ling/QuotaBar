@@ -18,7 +18,7 @@ import Foundation
                     }
                     throw ReadIssue.badData
                 } catch ReadIssue.signedOut {
-                    print("\(service.rawValue) account \(i+1) did not inherit login")
+                    print("\(service.rawValue) account \(i) did not inherit login")
                 }
             }
         }

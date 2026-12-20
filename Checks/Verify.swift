@@ -8,7 +8,7 @@ import SwiftUI
         checks += 1
     }
 
-    static func main() throws {
+    static func main() async throws {
         let now = try Date("2026-12-19T11:45:00Z", strategy:.iso8601)
         let end = now.addingTimeInterval(302400)
         let week: Object = ["usedPercent":77,"windowDurationMins":10080,"resetsAt":end.timeIntervalSince1970]
@@ -73,29 +73,42 @@ import SwiftUI
         check(ag.windows[3].value(.remaining) == "16 次" && ag.windows[3].percent(.remaining) == nil,"counts stay available")
         let free = try Parse.antigravity(Data(#"{"quota":{"gemini-weekly":{"remaining_fraction":0.1}}}"#.utf8))
         check(free.plan == nil && free.windows.count == 1,"avoid guessing a plan")
-        let m = Monitor()
-        m.accounts[.codex] = [0,1,2]
-        m.accept(.init(.codex),first)
-        m.accept(.init(.codex,1),both)
-        m.accept(.init(.codex,2),fresh)
-        check(m.slots.map { m.readings[$0]?.plan } == ["Pro Lite","Plus","Business X"], "mixed accounts")
-        m.accept(.init(.codex,2),first)
-        check(m.duplicate(.init(.codex,2)) && m.visibleWindows(.init(.codex,2)).isEmpty, "duplicate account")
-        m.accept(.init(.codex),both)
-        check(m.readings[.init(.codex)]?.plan == "Plus" && m.visibleWindows(.init(.codex)).count == 2, "plan change")
-        m.accept(.init(.codex),.failed(.signedOut))
-        check(m.readings[.init(.codex)]?.plan == nil && m.visibleWindows(.init(.codex)).isEmpty, "no stale identity")
         let profilesDomain = "QuotaBar.Test." + UUID().uuidString
         let settings = UserDefaults(suiteName:profilesDomain)!
         defer { settings.removePersistentDomain(forName:profilesDomain) }
-        check(Provider.allCases.allSatisfy { Clients.configured($0,settings) == [0] }, "unfinished logins omitted")
+        let empty = Monitor(defaults:settings)
+        for service in Provider.allCases {
+            empty.selected = service
+            empty.refresh(service)
+            check(empty.slots.isEmpty && empty.addIndex == 1 && empty.busy.isEmpty && empty.entries.isEmpty,"no implicit profile for \(service)")
+            check(Clients.load(service,index:0,profile:nil).issue == .signedOut && Clients.home(service,Int.max) == nil,"default profile cannot be queried")
+            check(Clients.home(service,1)?.lastPathComponent == "2","preserve existing directory")
+        }
+        check(!empty.showUpgradeNotice && empty.showTimeHint,"fresh install skips migration")
+        empty.login = .init(.agy)
+        empty.finishLogin(.init(.agy),.failure(.missing),attempt:UUID())
+        check(empty.missingTool == [.agy] && empty.slots.isEmpty,"no phantom account after missing tool")
+        empty.login = .init(.agy)
+        empty.finishLogin(.init(.agy),.failure(.signedOut),attempt:UUID())
+        check(empty.slots.isEmpty && empty.timeLabel == "登录未完成","cancellation does not register account")
+        empty.login = .init(.agy)
+        empty.finishLogin(.init(.agy),.success(ag),attempt:UUID())
+        check(empty.slots.isEmpty && empty.timeLabel == "无法确认账号身份","no anonymous logins")
         settings.setPersistentDomain(["connectedAccounts":[1,3,1,2,4,0,-1,Int.max],"connectedAccounts.claude":[1,2,4],
                                     "connectedAccounts.agy":[1,2,3,4,5]],forName:profilesDomain)
-        check(Clients.configured(.codex,settings) == [0,1,2,3,4], "all valid Codex accounts")
-        check(Clients.configured(.claude,settings) == [0,1,2,4] && Clients.configured(.agy,settings).count == 6, "independent profiles")
+        check(Clients.configured(.codex,settings) == [1,2,3,4], "all valid Codex accounts")
+        check(Clients.configured(.claude,settings) == [1,2,4] && Clients.configured(.agy,settings).count == 5, "independent profiles")
         check(Set(Provider.allCases.compactMap { Clients.home($0,1) }).count == 3,"separate service directories")
         check(Provider.allCases.allSatisfy { Clients.home($0,0) == nil && Clients.home($0,1) != Clients.home($0,4) },"isolated extra accounts")
         let profiles = Monitor(defaults:settings)
+        check(profiles.showUpgradeNotice,"migration notice for older profiles")
+        profiles.dismissUpgradeNotice()
+        check(!Monitor(defaults:settings).showUpgradeNotice,"migration notice dismissed once")
+        profiles.preferences.selected["codex.1"] = [.init(first.summary!)]
+        profiles.accept(.init(.codex),.failed(.signedOut))
+        profiles.login = .init(.codex)
+        profiles.finishLogin(.init(.codex),.success(first),attempt:UUID())
+        check(profiles.pins(for:.init(.codex)).isEmpty,"unverified legacy profile does not transfer pinned usage")
         profiles.selected = .claude
         check(profiles.addIndex == 3,"reuse unused directory")
         let address = "work@example.invalid"
@@ -106,58 +119,85 @@ import SwiftUI
         check(ag.identifying(.agy,email:address).identity != c.identifying(.claude,email:address).identity,"distinct identities by service")
         for service in Provider.allCases {
             profiles.selected = service
-            profiles.accounts[service] = Array(0...9)
+            profiles.accounts[service] = Array(1...10)
             for slot in profiles.slots {
                 let sample = service == .agy ? ag : both
-                profiles.accept(slot,sample.identifying(service,email:"test\(slot.index)@example.invalid"))
+                profiles.accept(slot,slot == .init(.codex) ? first : sample.identifying(service,email:"test\(slot.index)@example.invalid"))
             }
-            check(profiles.slots.last?.title == "账号 10" && profiles.addIndex == 10,"add accounts beyond ten for \(service)")
+            check(profiles.slots.last?.title == "账号 10" && profiles.addIndex == 11,"add accounts beyond ten for \(service)")
             check(PanelView(model:profiles).height == 614,"long lists scroll for \(service)")
-            let last = Monitor.Slot(service,9)
+            let last = Monitor.Slot(service,10)
             check(profiles.menuRows.contains { $0.slot == last && $0.title.contains("账号 10") },"menu distinguishes \(service) accounts")
-            profiles.accept(last,profiles.readings[Monitor.Slot(service)]!)
-            check(profiles.duplicate(last) && profiles.visibleWindows(last).isEmpty,"duplicate in \(service)")
-            profiles.accept(last,.failed(.signedOut))
-            check(!profiles.duplicate(last),"signed out clears duplicate in \(service)")
+            profiles.accounts[service]?.append(11)
+            let duplicate = Monitor.Slot(service,11)
+            profiles.accept(duplicate,profiles.readings[Monitor.Slot(service)]!)
+            check(profiles.duplicate(duplicate) && profiles.visibleWindows(duplicate).isEmpty && profiles.visibleSlots.count == 10,"duplicate in \(service)")
+            profiles.accept(duplicate,.failed(.signedOut))
+            check(!profiles.duplicate(duplicate),"signed out clears duplicate in \(service)")
         }
         let menuDomain = "QuotaBar.MenuCheck." + UUID().uuidString
         let isolated = UserDefaults(suiteName:menuDomain)!
         defer { isolated.removePersistentDomain(forName:menuDomain) }
-        let main = Monitor.Slot(.codex), other = Monitor.Slot(.codex,1)
+        let main = Monitor.Slot(.codex), other = Monitor.Slot(.codex,2)
         let names = Monitor(defaults:isolated)
-        names.accounts[.codex] = [0,1]
-        names.accept(main,first)
-        names.accept(other,both)
+        names.login = main
+        names.selected = .agy
+        names.finishLogin(main,.success(first),attempt:UUID())
+        check(names.slots.isEmpty && names.indices(.codex) == [1],"callback respects the service that started login")
+        names.selected = .codex
+        names.login = other
+        names.finishLogin(other,.success(first),attempt:UUID())
+        check(names.indices(.codex) == [1] && names.timeLabel == "账号已添加","same account cannot be added twice")
+        names.login = other
+        names.finishLogin(other,.success(both),attempt:UUID())
+        check(names.slots == [main,other] && names.slots.map { names.readings[$0]?.plan } == ["Pro Lite","Plus"],"separate logins")
+        names.connect(1)
+        check(names.login == nil,"healthy login cannot be overwritten")
+        names.now = now
+        let guideHeight = PanelView(model:names).height
+        names.dismissTimeHint()
+        check(guideHeight == PanelView(model:names).height + 49 && !Monitor(defaults:isolated).showTimeHint,"one hint per installation")
+        names.togglePin(.init(both.windows[0]),for:other)
         check(first.email == "one@example.invalid" && both.email == "two@example.invalid","account emails stay distinct")
         names.rename(main,to:"  个人  ")
         names.rename(other,to:"工作")
         check(names.nickname(main) == "个人" && names.nickname(other) == "工作","different account names")
-        check(names.menuRows.first?.title == "Codex · 个人" && names.entries[1].source == "Codex 工作","names in settings and status bar")
+        check(names.menuRows.first?.title == "Codex · 个人" && names.entries[1].nickname == "工作","names in settings and status bar")
         check(names.menuDetails(names.entries).joined().contains("工作") && !names.menuDetails(names.entries).joined().contains("@"),"email stays out of menu tooltips")
         let storedNames = isolated.dictionary(forKey:"accountNicknames") ?? [:]
         check(storedNames.count == 2 && !storedNames.keys.contains(where: { $0.contains("@") }),"preferences do not store email keys")
         let relaunched = Monitor(defaults:isolated)
-        relaunched.accept(other,first)
-        check(relaunched.nickname(other) == "个人","nickname follows account across slots and launches")
-        relaunched.editingAccount = other
+        check(relaunched.slots == [main,other] && relaunched.nickname(other) == "工作","restore accounts and nicknames before first refresh")
         relaunched.accept(other,both)
-        check(relaunched.editingAccount == nil && relaunched.nickname(other) == "工作","switching accounts cancels pending edits")
-        relaunched.accept(other,Parse.codex(account:["email":"two@example.invalid","workspaceName":"Studio"],limits:[:]))
-        check(relaunched.nickname(other) == nil,"different workspaces do not share a nickname")
-        relaunched.accept(other,Parse.codex(account:["email":" TWO@example.invalid "],limits:[:]))
-        check(relaunched.nickname(other) == "工作","missing limits preserve the verified account")
+        relaunched.editingAccount = other
         relaunched.accept(other,.failed(.signedOut))
-        check(relaunched.nickname(other) == nil && relaunched.readings[other]?.email == nil,"logout clears the visible identity")
+        check(relaunched.editingAccount == nil && relaunched.nickname(other) == "工作" && relaunched.readings[other]?.email == nil,"no stale email, retain nickname on expiry")
+        let originalDirectory = Clients.profile(.codex,2,isolated)
+        relaunched.login = other
+        relaunched.finishLogin(other,.success(first),attempt:UUID())
+        check(relaunched.timeLabel == "请登录原账号" && originalDirectory != nil && Clients.profile(.codex,2,isolated) == originalDirectory && relaunched.visibleWindows(other).isEmpty && relaunched.nickname(other) == "工作","wrong login never takes over")
+        relaunched.accept(other,Parse.codex(account:["email":"two@example.invalid","workspaceName":"Studio"],limits:[:]))
+        check(relaunched.readings[other]?.issue == .wrongAccount,"different workspace cannot take over")
+        relaunched.accept(other,fresh)
+        check(relaunched.visibleWindows(other).isEmpty,"do not attach anonymous readings to a bound profile")
+        relaunched.accept(other,Parse.codex(account:["email":" TWO@example.invalid "],limits:[:]))
+        check(relaunched.nickname(other) == "工作" && relaunched.readings[other]?.issue == .badData,"missing limits preserve the verified account")
+        relaunched.login = other
+        relaunched.finishLogin(other,.success(both),attempt:UUID())
+        check(relaunched.pins(for:other) == [.init(first.summary!)] && relaunched.visibleWindows(other).count == 2,"relogin restores readings and keeps pins")
+        relaunched.accept(other,Parse.codex(account:["email":"two@example.invalid","planType":"Pro"],limits:["rateLimits":data]))
+        check(relaunched.readings[other]?.plan == "Pro","same account can upgrade")
         names.rename(main,to:"  ")
         names.rename(other,to:"")
         check(names.nickname(main) == nil && names.nickname(other) == nil,"clear name to restore defaults")
         for provider in [Provider.claude,.agy] {
             let slot = Monitor.Slot(provider,3)
-            names.accounts[provider] = [0,3]
+            names.accounts[provider] = [3]
+            isolated.set([3],forKey:provider.accountsKey)
             names.accept(slot,c.identifying(provider,email:address))
             names.rename(slot,to:provider.tool)
             names.togglePin(.init(c.windows[0]),for:slot)
-            check(names.entries.last?.source.contains(provider.tool) == true,"nickname in \(provider) menu")
+            check(names.entries.last?.nickname == provider.tool,"nickname in \(provider) menu")
         }
         let restored = Monitor(defaults:isolated)
         for provider in [Provider.claude,.agy] {
@@ -169,93 +209,109 @@ import SwiftUI
         isolated.set(saved,forKey:"menuPreferences")
         let migrated = MenuPreferences.load(isolated)
         check(migrated == MenuPreferences(style:.number,showLabel:false,forecast:true,selected:["claude.0":[]]),"keep preferences from before quota mode")
-        MenuPreferences().save(isolated)
-        let bar = Monitor(defaults:isolated)
-        bar.accounts[.codex] = [0,1,2]
-        bar.accept(.init(.codex),first)
-        bar.accept(.init(.codex,1),both)
-        bar.accept(.init(.codex,2),fresh)
-        bar.accept(.init(.claude),c)
-        bar.accept(.init(.agy),ag)
-        check(bar.entries.map { $0.window?.used } == [77,77,0], "original menu defaults")
-        check(bar.menuRows.count == 7, "per account, provider and quota group")
+        let hidden = Monitor(defaults:isolated)
+        hidden.preferences.selected = ["codex.0":[.init(first.summary!)],"codex.1":[],"codex.2":[]]
+        hidden.accept(main,first)
+        hidden.accept(other,both)
+        check(hidden.entries.isEmpty && hidden.slots == [main,other],"old auto pin cannot override hidden accounts")
+        let testSuite = "QuotaBar.Bar." + UUID().uuidString
+        let menu = UserDefaults(suiteName:testSuite)!
+        defer { menu.removePersistentDomain(forName:testSuite) }
+        let bar = Monitor(defaults:menu)
+        bar.accounts = [.codex:[1,2,3],.claude:[1],.agy:[1]]
+        bar.accept(main,first)
+        bar.accept(other,both)
+        bar.accept(.init(.codex,3),fresh.identifying(.codex,email:"three@example.invalid"))
+        bar.accept(.init(.claude),c.identifying(.claude,email:address))
+        bar.accept(.init(.agy),ag.identifying(.agy,email:address))
+        check(bar.entries.map { $0.window?.minutes } == [10080,300,10080,nil,300,10080,300,10080],"default periods for each provider")
+        check(bar.menuRows.count == 7,"per account, provider and quota group")
         let pinWeek = MenuPreferences.Pin(first.summary!)
         let pinSession = MenuPreferences.Pin(both.windows[0])
-        bar.togglePin(pinWeek,for:.init(.codex,1))
-        bar.togglePin(pinSession,for:.init(.codex,1))
-        bar.togglePin(pinSession,for:.init(.claude))
-        bar.togglePin(.init(ag.windows[1]),for:.init(.agy))
-        check(bar.entries.map { $0.window?.used } == [77,32,0,0,50], "cross-provider selection")
+        bar.togglePin(pinWeek,for:other)
+        bar.togglePin(pinWeek,for:.init(.claude))
+        bar.togglePin(.init(ag.windows[0]),for:.init(.agy))
+        check(bar.entries.map { $0.window?.used } == [77,32,0,0,50],"cross-provider selection")
         bar.selected = .agy
-        check(bar.entries.first?.period == "每周", "dashboard does not affect pins")
+        check(bar.entries.first?.period == "每周","dashboard does not affect pins")
         bar.accept(.init(.claude),.failed(.timeout))
-        check(bar.entries[3].window == nil, "unavailable entry does not report 0%")
-        bar.accept(.init(.claude),c)
-        check(bar.entries[3].window?.minutes == 300, "pin survives query interruption")
-        bar.accept(.init(.codex,1),.init(plan:"Plus",windows:[first.summary!]))
-        check(bar.entries[1].window == nil, "do not relabel a weekly quota as five hours")
-        check(bar.choices(for:.init(.codex,1)).contains(pinSession),"allow removal of unavailable pin")
-        bar.accept(.init(.codex,1),both)
+        check(bar.entries[3].window == nil && bar.menuDetails(bar.entries)[3].contains("未读到额度"),"unavailable entry does not report 0%")
+        bar.accept(.init(.claude),c.identifying(.claude,email:address))
+        check(bar.entries[3].window?.minutes == 300,"pin survives query interruption")
+        bar.accept(other,Reading(plan:"Plus",windows:[first.summary!]).identifying(.codex,email:both.email))
+        check(bar.entries[1].window == nil && bar.choices(for:other).contains(pinSession),"unavailable five-hour period stays removable")
+        bar.togglePin(pinWeek,for:other)
+        let partial = MenuArtwork.layout(bar.entries,bar.preferences,at:now)
+        check(partial.parts.contains { if case .split(2,nil,77) = $0.0 { return true }; return false },"missing upper arc and available lower arc")
+        bar.accept(other,both)
+        bar.togglePin(pinWeek,for:other)
         bar.preferences.showNames = true
         bar.preferences.showTimer = true
-        bar.preferences.showLabel = false
-        bar.preferences.style = .ring
-        check(Monitor(defaults:isolated).preferences == bar.preferences, "preferences survive restart")
-        check(bar.entries[0].timer(at:now) == "3d12h" && bar.entries[1].timer(at:now) == nil, "reset and unknown reset")
+        check(Monitor(defaults:menu).preferences == bar.preferences,"preferences survive restart")
         let entries = bar.entries
-        check(entries[0].detail(at:now,mode:.used).contains("主账号") && entries.last!.detail(at:now,mode:.used).contains("Gemini"),"full menu tooltip")
+        check(entries[0].timer(at:now) == "3d12h" && entries[1].timer(at:now) == nil,"reset and unknown reset")
+        check(entries[0].detail(at:now,mode:.used).contains("Codex #1") && entries.last!.detail(at:now,mode:.used).contains("Gemini"),"full menu tooltip")
         let num = MenuArtwork.image([entries[1]],.init(style:.number),at:now)
         let ring = MenuArtwork.image([entries[1]],.init(style:.ring),at:now)
-        let combined = MenuArtwork.image([entries[1]],.init(),at:now)
-        check(ring.size.width < num.size.width && num.size.width < combined.size.width, "three menu styles")
+        let combined = MenuArtwork.image([entries[1]],.init(style:.both),at:now)
+        check(ring.size.width < num.size.width && num.size.width < combined.size.width,"three menu styles")
         check(MenuArtwork.image([],bar.preferences,at:now).size.width > 0,"empty selection retains control")
         check(MenuArtwork.image(entries+entries,bar.preferences,at:now).size.width <= 322,"overflow stays bounded")
-        check(MenuArtwork.image([entries[0]],.init(showLabel:false),at:now).size.width < combined.size.width, "optional used label")
-        let duo = Monitor(defaults:isolated)
-        duo.accounts[.codex] = [0]
-        duo.accept(.init(.codex),first)
-        duo.accept(.init(.claude),c)
+        check(MenuArtwork.image([entries[0]],.init(showLabel:true),at:now).size.width > ring.size.width,"optional used label")
+        bar.preferences = .init()
+        check(MenuPreferences.load(menu) == MenuPreferences() && bar.entries.count == 8,"restore defaults")
+        let duo = Monitor(defaults:menu)
+        duo.accounts = [.codex:[1],.claude:[1]]
+        duo.accept(main,first)
+        duo.accept(.init(.claude),c.identifying(.claude,email:address))
         duo.preferences = MenuPreferences(showNames:true,showTimer:true)
-        duo.togglePin(pinWeek,for:.init(.claude))
+        duo.togglePin(pinSession,for:.init(.claude))
         let pair = MenuArtwork.image(duo.entries,duo.preferences,at:now)
         let lead = MenuArtwork.image([duo.entries[0]],duo.preferences,at:now)
-        check(pair.size.width > lead.size.width + 90 && pair.size.width <= 322,"keep both named weekly readings with timers")
-        check(duo.entries.last?.timer(at:now) == "3h15m", "compact short reset")
-        func labels(_ layout:MenuArtwork.Layout) -> [String] {
-            layout.parts.compactMap { part,_ in
-                if case let .text(text,false,_,_) = part { return text }
-                return nil
-            }
-        }
+        check(pair.size.width > lead.size.width + 60 && pair.size.width <= 322,"keep weekly readings with timers")
+        check(duo.entries.last?.timer(at:now) == "3h15m","compact short reset")
         let forecast = MenuForecast(text:"Codex 重置预计 12:00 起",brief:"预告 12:00")
-        duo.preferences = .init()
-        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now)) == ["已用"],"single reading keeps minimal label")
-        duo.preferences.mode = .remaining
+        duo.preferences = .init(style:.both,mode:.remaining,showLabel:true)
         let left = MenuArtwork.layout(duo.entries,duo.preferences,at:now)
-        check(labels(left) == ["剩余"] && left.parts.contains { if case .ring(23) = $0.0 { return true }; return false } &&
+        check(left.parts.contains { if case .text("剩余",false,_,_) = $0.0 { return true }; return false } &&
+              left.parts.contains { if case .ring(1,23) = $0.0 { return true }; return false } &&
               left.parts.contains { if case .text("23%",true,_,_) = $0.0 { return true }; return false },"remaining label, ring and number agree")
-        check(duo.menuDetails(duo.entries).first?.contains("剩余 23%") == true && Monitor(defaults:isolated).preferences.mode == .remaining,"menu tooltip and saved quota mode")
-        duo.preferences.mode = .used
-        check(labels(MenuArtwork.layout(duo.entries,.init(showNames:true),at:now)).contains("Codex·周"),"optional single label")
-        duo.togglePin(pinSession,for:.init(.claude))
-        duo.togglePin(pinWeek,for:.init(.claude))
+        check(duo.menuDetails(duo.entries).first?.contains("剩余 23%") == true && Monitor(defaults:menu).preferences.mode == .remaining,"menu tooltip and saved quota mode")
         for style in MenuPreferences.Style.allCases {
             let layout = MenuArtwork.layout(duo.entries,.init(style:style),at:now,forecast:forecast)
-            check(layout.width <= 322 && layout.visibleCount == 3,"keep three labeled readings with forecast in \(style)")
-            check(labels(layout).suffix(3) == ["Codex 周","Claude 5h","周"],"distinguish sources and both Claude periods in \(style)")
+            check(layout.width <= 322 && layout.visibleCount == 3,"keep three readings with forecast in \(style)")
+            check(layout.parts.filter { if case .icon = $0.0 { return true }; return false }.count == 2,"two distinct service icons")
         }
-        duo.accept(.init(.claude),.failed(.timeout))
-        check(duo.menuDetails(duo.entries).last?.contains("未读到额度") == true && duo.entries.last?.window == nil,"missing usage never implies remaining quota")
-        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)).contains("Claude 5h"),"missing readings retain their labels")
-        duo.preferences = .init()
-        duo.accounts[.codex] = [0,1,2]
-        for i in 0...2 { duo.accept(.init(.codex,i),Reading(plan:"Pro",windows:[Window(minutes:Window.week,used:Double(73+i))!])) }
+        let sample = Array(bar.entries[1...2].reversed())
+        let split = MenuArtwork.layout(sample,.init(mode:.remaining),at:now)
+        check(split.parts.contains { if case .split(2,68,23) = $0.0 { return true }; return false },"5h above week in either input order")
+        check(bar.menuDetails(sample)[0].contains("上弧 · 5 小时") && bar.menuDetails(sample)[1].contains("下弧 · 每周"),"hover labels explain both arcs")
+        check(split.width < ring.size.width,"two periods take one ring without text")
+        let different = [bar.entries[0],bar.entries[1],bar.entries[6],bar.entries[5]]
+        let separate = MenuArtwork.layout(different,.init(),at:now)
+        check(!separate.parts.contains { if case .split = $0.0 { return true }; return false },"never pair different accounts or providers")
+        duo.accounts = [.agy:[1]]
+        duo.accept(.init(.agy),Reading(plan:nil,windows:[ag.windows[1],ag.windows[2]]).identifying(.agy,email:address))
+        duo.togglePin(.init(ag.windows[2]),for:.init(.agy))
+        let models = MenuArtwork.layout(duo.entries,.init(),at:now)
+        check(models.parts.filter { if case .ring = $0.0 { return true }; return false }.count == 2,"never pair model groups")
+        duo.accounts = [.codex:[1,2,4]]
+        duo.accept(.init(.codex,4),first)
+        check(duo.entries.count == 1,"duplicate excluded")
+        duo.accept(other,both)
         let accounts = MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)
-        check(labels(accounts).suffix(3) == ["Codex 周 #1","#2","#3"] && accounts.width <= 322,"three Codex accounts retain distinct numbers")
-        bar.preferences = .init()
-        check(MenuPreferences.load(isolated) == MenuPreferences() && bar.entries.count == 3, "restore defaults")
-        bar.accept(.init(.codex,1),first)
-        check(bar.entries.count == 2,"duplicate excluded")
+        check(accounts.parts.contains { if case .split(2,32,77) = $0.0 { return true }; return false } &&
+              accounts.parts.filter { if case .icon = $0.0 { return true }; return false }.count == 1,"one service icon and distinct account numbers")
+        let sameNames = [1,2,100].map { MenuEntry(slot:.init(.codex,$0),group:"",nickname:"工作",period:"每周",window:first.summary) }
+        for style in MenuPreferences.Style.allCases {
+            let layout = MenuArtwork.layout(sameNames,.init(style:style,showNames:true),at:now)
+            let labels = layout.parts.compactMap { part,_ -> String? in
+                if case .text(let label,false,_,_) = part { return label }
+                return nil
+            }
+            check(labels.contains("#100") && (style != .number || (labels.contains("#1") && labels.contains("#2"))),"explicit numbers for same names and three-digit accounts")
+        }
+        try await checkLogin()
         try checkResets()
         print("\(checks) checks passed")
     }

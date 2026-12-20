@@ -4,12 +4,12 @@ import SwiftUI
 @MainActor final class Monitor: ObservableObject {
     struct Slot: Hashable, Sendable {
         var provider: Provider
-        var index: Int = 0
-        init(_ provider: Provider, _ index: Int = 0) {
+        var index: Int
+        init(_ provider: Provider, _ index: Int = 1) {
             self.provider = provider
             self.index = index
         }
-        var title: String { index == 0 ? "主账号" : "账号 \(index + 1)" }
+        var title: String { "账号 \(index)" }
     }
 
     private let defaults: UserDefaults
@@ -24,8 +24,24 @@ import SwiftUI
     @Published var editingAccount: Slot?
     @Published private var nicknames: [String:String]
 
+    private var identities: [String:String]
+    @Published private(set) var showUpgradeNotice: Bool
+    @Published private(set) var showTimeHint: Bool
+
+    func dismissUpgradeNotice() {
+        showUpgradeNotice = false
+        defaults.set(false,forKey:"showUpgradeNotice")
+        changed?()
+    }
+
+    func dismissTimeHint() {
+        showTimeHint = false
+        defaults.set(true,forKey:"timeHintSeen")
+        changed?()
+    }
+
     func nickname(_ slot: Slot) -> String? {
-        guard let key = readings[slot]?.identity else { return nil }
+        guard let key = readings[slot]?.identity ?? identities[slot.preferenceKey] else { return nil }
         return nicknames[key]
     }
 
@@ -41,6 +57,15 @@ import SwiftUI
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.nicknames = (defaults.dictionary(forKey:"accountNicknames") ?? defaults.dictionary(forKey:"codexNicknames")) as? [String:String] ?? [:]
+        self.identities = defaults.dictionary(forKey:"managedIdentities") as? [String:String] ?? [:]
+        if defaults.object(forKey:"showUpgradeNotice") == nil {
+            let upgrading = ["menuPreferences","accountNicknames","codexNicknames","aihotNotifications"].contains {
+                defaults.object(forKey:$0) != nil
+            } || Provider.allCases.contains { !Clients.configured($0,defaults).isEmpty || defaults.data(forKey:"aihot." + $0.tool) != nil }
+            defaults.set(upgrading,forKey:"showUpgradeNotice")
+        }
+        self.showUpgradeNotice = defaults.bool(forKey:"showUpgradeNotice")
+        self.showTimeHint = !defaults.bool(forKey:"timeHintSeen")
         self.preferences = MenuPreferences.load(defaults)
         self.accounts = Dictionary(uniqueKeysWithValues:Provider.allCases.map { ($0,Clients.configured($0,defaults)) })
         notifications = defaults.bool(forKey:"aihotNotifications")
@@ -68,7 +93,12 @@ import SwiftUI
     }
 
     func menuDetails(_ items:[MenuEntry]) -> [String] {
-        let usage = items.map { $0.detail(at:now,mode:preferences.mode) }
+        let usage = MenuArtwork.groups(items).flatMap { group in
+            group.enumerated().map { index, item in
+                let arc = group.count == 2 && preferences.style != .number ? (index == 0 ? "上弧" : "下弧") : nil
+                return item.detail(at:now,mode:preferences.mode,arc:arc)
+            }
+        }
         guard preferences.forecast else { return usage }
         return notices.map { "AIHOT · " + $0.provider.resetName + " " + $0.title + " · " + $0.event.timing($0.phase,now:now) } + usage
     }
@@ -151,19 +181,21 @@ import SwiftUI
     @Published var updated: [Slot: Date] = [:]
     @Published var busy = Set<Slot>()
     @Published var login: Slot?
-    @Published var loginFailed: Provider?
+    @Published var loginMessage: (provider:Provider, text:String)?
+    @Published var missingTool = Set<Provider>()
     private var refreshTasks: [Provider:Task<Void,Never>] = [:]
     var changed: (() -> Void)?
     private var timer: Timer?
     private var nextScan = Date.distantPast
 
-    func indices(_ service: Provider) -> [Int] { accounts[service] ?? [0] }
+    func indices(_ service: Provider) -> [Int] { accounts[service] ?? [] }
     var slots: [Slot] { indices(selected).map { Slot(selected,$0) } }
+    var visibleSlots: [Slot] { slots.filter { !duplicate($0) } }
     var isBusy: Bool { slots.contains(where: busy.contains) }
     var addIndex: Int {
         let current = indices(selected)
-        for (candidate,index) in current.enumerated() where candidate != index { return candidate }
-        return current.count
+        for (offset,index) in current.enumerated() where offset + 1 != index { return offset + 1 }
+        return current.count + 1
     }
     func duplicate(_ slot: Slot) -> Bool { duplicates.contains(slot) }
     func visibleWindows(_ slot: Slot) -> [Window] {
@@ -172,7 +204,7 @@ import SwiftUI
     }
     var timeLabel: String {
         if login?.provider == selected { return "等待浏览器登录" }
-        if loginFailed == selected { return "登录未完成" }
+        if loginMessage?.provider == selected { return loginMessage?.text ?? "" }
         if isBusy { return "正在更新" }
         guard let d = slots.compactMap({ updated[$0] }).max() else { return "" }
         let minutes = Int(now.timeIntervalSince(d) / 60)
@@ -203,19 +235,36 @@ import SwiftUI
         }
     }
     func refresh(_ service: Provider) {
+        if loginMessage?.provider == service { loginMessage = nil }
         for i in indices(service) { update(Slot(service,i)) }
     }
     private func update(_ slot: Slot) {
-        guard login != slot, busy.insert(slot).inserted else { return }
+        guard slot.index > 0, indices(slot.provider).contains(slot.index), login != slot, busy.insert(slot).inserted else { return }
         // Only one quota query per service runs at a time, even on a manual refresh.
         let previous = refreshTasks[slot.provider]
         refreshTasks[slot.provider] = Task {
             await previous?.value
-            let result = await Task.detached(priority:.utility) { Clients.load(slot.provider,index:slot.index) }.value
+            let profile = Clients.profile(slot.provider,slot.index,defaults)
+            let result = await Task.detached(priority:.utility) { Clients.load(slot.provider,index:slot.index,profile:profile) }.value
             accept(slot, result)
         }
     }
-    func accept(_ slot: Slot, _ result: Reading) {
+    func accept(_ slot: Slot, _ reading: Reading) {
+        guard slot.index > 0, indices(slot.provider).contains(slot.index) else { return }
+        var result = reading
+        if let key = reading.identity {
+            // A different login must not inherit this account's alias or menu selection.
+            if let saved = identities[slot.preferenceKey], saved != key {
+                result = .failed(.wrongAccount)
+            } else if identities[slot.preferenceKey] == nil {
+                identities[slot.preferenceKey] = key
+                defaults.set(identities,forKey:"managedIdentities")
+            }
+        } else if reading.issue == nil || !reading.windows.isEmpty {
+            result = .failed(.unidentified)
+        }
+        if reading.issue == .missing { missingTool.insert(slot.provider) }
+        else { missingTool.remove(slot.provider) }
         if editingAccount == slot && readings[slot]?.identity != result.identity { editingAccount = nil }
         readings[slot] = result
         var seen = Set<String>()
@@ -232,28 +281,76 @@ import SwiftUI
 
     func connect(_ index: Int) {
         let slot = Slot(selected,index)
-        guard login == nil, let home = Clients.home(slot.provider,index), !busy.contains(slot) else { return }
+        // Login writes to a new directory. Some clients also key credentials by path,
+        // so adopt the verified directory in place instead of moving its contents.
+        let attempt = UUID()
+        guard login == nil, let home = Clients.home(slot.provider,index,profile:attempt), !busy.contains(slot),
+              (index == addIndex || (indices(selected).contains(index) && readings[slot]?.issue != nil)) else { return }
         login = slot
-        loginFailed = nil
+        loginMessage = nil
+        missingTool.remove(slot.provider)
+        changed?()
         Task {
-            let response = await Task.detached(priority:.userInitiated) {
-                try? Clients.connect(slot.provider,at:home) { url in
-                    Task { @MainActor in NSWorkspace.shared.open(url) }
-                }
+            let response = await Task.detached(priority:.userInitiated) { () -> Result<Reading, ReadIssue> in
+                do {
+                    return .success(try Clients.connect(slot.provider,at:home) { url in
+                        Task { @MainActor in NSWorkspace.shared.open(url) }
+                    })
+                } catch { return .failure(error as? ReadIssue ?? .unavailable) }
             }.value
-            login = nil
-            let existing = indices(slot.provider)
-            if let response {
-                if !existing.contains(index) {
-                    let connected = (existing + [index]).sorted()
-                    accounts[slot.provider] = connected
-                    defaults.set(connected.filter { $0 > 0 },forKey:slot.provider.accountsKey)
-                }
-                accept(slot,response)
-            } else {
-                loginFailed = slot.provider
-                if existing.contains(index) { update(slot) }
+            // The first refresh after an upgrade may still be identifying older accounts.
+            // Let it finish before judging whether this login is a duplicate.
+            if case .success = response, busy.contains(where: {
+                $0.provider == slot.provider && identities[$0.preferenceKey] == nil
+            }) {
+                await refreshTasks[slot.provider]?.value
             }
+            if !finishLogin(slot,response,attempt:attempt) {
+                // Only discard the new, unregistered attempt. Never touch a prior profile.
+                try? FileManager.default.removeItem(at:home)
+            }
+        }
+    }
+
+    @discardableResult
+    func finishLogin(_ slot: Slot, _ response: Result<Reading,ReadIssue>, attempt:UUID) -> Bool {
+        guard login == slot else { return false }
+        login = nil
+        let service = slot.provider
+        let existing = indices(service)
+        func reject(_ message:String) -> Bool {
+            loginMessage = (service,message)
+            changed?()
+            return false
+        }
+        switch response {
+        case .success(let reading):
+            guard let id = reading.identity else { return reject("无法确认账号身份") }
+            let original = identities[slot.preferenceKey]
+            if let original, original != id { return reject("请登录原账号") }
+            if existing.contains(where: { $0 != slot.index && identities[Slot(service,$0).preferenceKey] == id }) {
+                return reject("账号已添加")
+            }
+            if existing.contains(slot.index) && original == nil {
+                // A signed-out legacy profile has no verified identity to match against.
+                preferences.selected[slot.preferenceKey] = []
+            }
+            defaults.set(attempt.uuidString,forKey:Clients.profileKey(service,slot.index))
+            loginMessage = nil
+            if !existing.contains(slot.index) {
+                let connected = (existing + [slot.index]).sorted()
+                accounts[service] = connected
+                defaults.set(connected,forKey:service.accountsKey)
+                if showUpgradeNotice { dismissUpgradeNotice() }
+            }
+            accept(slot,reading)
+            return true
+        case .failure(.missing):
+            missingTool.insert(service)
+            changed?()
+            return false
+        case .failure:
+            return reject("登录未完成")
         }
     }
 }

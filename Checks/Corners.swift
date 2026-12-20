@@ -12,18 +12,19 @@ import ScreenCaptureKit
                 let domain = "QuotaBar.Optics." + UUID().uuidString
                 let prefs = UserDefaults(suiteName:domain)!
                 let model = Monitor(defaults:prefs)
-                model.accounts[.codex] = [0]
+                model.dismissTimeHint()
+                for service in Provider.allCases { model.accounts[service] = [1] }
                 model.accept(.init(.codex),Reading(plan:"Pro Lite",windows:[
                     Window(minutes:10080,used:76,reset:Date().addingTimeInterval(400000))!
-                ]))
+                ]).identifying(.codex,email:"test1@example.invalid"))
                 model.accept(.init(.claude),Reading(plan:"Pro",windows:[
                     Window(minutes:300,used:0)!, Window(minutes:10080,used:91,reset:Date().addingTimeInterval(18000))!
-                ]))
+                ]).identifying(.claude,email:"test1@example.invalid"))
                 model.accept(.init(.agy),Reading(plan:"Google AI Pro",windows:[
                     Window("Gemini",minutes:300,used:32,reset:Date().addingTimeInterval(12360))!,
                     Window("Gemini",minutes:10080,used:9,reset:Date().addingTimeInterval(510000))!,
                     Window("Claude / GPT",minutes:300,used:0)!, Window("Claude / GPT",minutes:10080,used:0)!
-                ]))
+                ]).identifying(.agy,email:"test1@example.invalid"))
                 let popup = Popup(model:model)
                 popup.ignoresMouseEvents = true
                 popup.level = .normal
@@ -104,11 +105,11 @@ import ScreenCaptureKit
         let now = Date()
         for service:Provider in [.codex,.claude] {
             model.selected = service
-            model.accounts[service] = Array(0..<(service == .codex ? 3 : 6))
+            model.accounts[service] = Array(1...(service == .codex ? 3 : 6))
             for slot in model.slots {
                 var windows = [Window(minutes:10080,used:50,reset:now.addingTimeInterval(300000))!]
                 if service == .claude { windows.insert(Window(minutes:300,used:50,reset:now.addingTimeInterval(9000))!,at:0) }
-                model.accept(slot,Reading(plan:"Pro",windows:windows))
+                model.accept(slot,Reading(plan:"Pro",windows:windows).identifying(service,email:"test\(slot.index)@example.invalid"))
             }
             popup.placeGlass(at:NSPoint(x:120,y:70))
             popup.orderBack(nil)
