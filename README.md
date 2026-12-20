@@ -4,7 +4,9 @@
 
 macOS 26 及以上的原生菜单栏应用。点击菜单栏图标，在 Codex、Claude Code 和 Antigravity 之间切换。每 5 分钟重新查询个人用量，在已知重置时间到达时也会刷新。刷新按钮只查当前服务的个人额度。
 
-<img src="Preview/Accounts.png" width="418" alt="示例数据展示两个账号、双段圆环、5 小时和每周额度、重置倒计时">
+https://github.com/user-attachments/assets/2c57dc7c-578d-4492-859a-e6f4005c8200
+
+30 秒演示 · 下载原片 [1080p](https://github.com/Kaede-Ling/QuotaBar/releases/download/v1.2.0/QuotaBar.mp4) / [4K](https://github.com/Kaede-Ling/QuotaBar/releases/download/v1.2.0/QuotaBar-4K.mp4)
 
 ## 安装
 
@@ -29,6 +31,8 @@ QuotaBar 每分钟向已添加账号的服务查询一次命令行客户端的�
 称呼按账号保存在本机，应用于面板、菜单栏标签和设置。识别不到账号时使用默认称呼。菜单栏不会自动显示邮箱。
 
 ## 额度和外观
+
+<img src="Preview/Accounts.png" width="418" alt="示例数据展示两个账号、双段圆环、5 小时和每周额度、重置倒计时">
 
 点齿轮或右键点菜单栏图标打开「菜单栏设置」。在「额度显示」里选择「已用」或「剩余」，三个服务的面板、进度条、菜单栏数字、圆环和悬停提示会一起切换。例如已用 77% 对应剩余 23%。初始显示已用，修改会即时生效并保存在本机。
 
