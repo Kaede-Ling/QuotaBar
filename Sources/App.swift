@@ -6,6 +6,8 @@ import UserNotifications
     private let model = Monitor()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private lazy var popup = Popup(model:model)
+    private var appearanceObservation:NSKeyValueObservation?
+    private var menuLayout:MenuArtwork.Layout?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let b = item.button else { return }
@@ -14,6 +16,10 @@ import UserNotifications
         b.sendAction(on:[.leftMouseUp,.rightMouseUp])
         b.setAccessibilityLabel("QuotaBar 用量")
         popup.delegate = self
+        popup.didHide = { [weak self] in self?.update() }
+        appearanceObservation = b.observe(\.effectiveAppearance) { [weak self] _,_ in
+            Task { @MainActor in self?.update() }
+        }
         UNUserNotificationCenter.current().delegate = self
         model.changed = { [weak self] in self?.update() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector:#selector(woke),name:NSWorkspace.didWakeNotification,object:nil)
@@ -37,9 +43,7 @@ import UserNotifications
         let id = response.notification.request.identifier
         if let provider = Provider.allCases.first(where:{ id.hasPrefix($0.tool + ".") }) {
             Task { @MainActor in
-                self.model.showingSettings = false
-                self.model.selected = provider
-                self.show()
+                self.show(page:provider)
             }
         }
         completionHandler()
@@ -47,43 +51,71 @@ import UserNotifications
 
     @objc private func woke() { model.tick() }
 
-    private func update() {
+    private func update(opening:Bool = false) {
         guard let b = item.button else { return }
         let entries = model.entries
         let labels = model.menuDetails(entries)
         b.toolTip = labels.isEmpty ? "QuotaBar · 右键设置菜单栏" : labels.joined(separator:"\n")
         b.setAccessibilityValue(labels.joined(separator:"，"))
-        b.image = MenuArtwork.image(entries,model.preferences,at:model.now,forecast:model.menuForecast)
-        if popup.isVisible { position() }
-    }
-
-    private func position() {
-        guard let b = item.button, let bar = b.window, let screen = bar.screen else { return }
+        let shown = opening || popup.isVisible
+        let layout = MenuArtwork.layout(entries,model.preferences,at:model.now,forecast:model.menuForecast)
+        menuLayout = layout
+        let white = b.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
+        let lifted = shown && !model.showingSettings ? model.selected : nil
+        b.image = layout.image(whiteIcons:white,lifted:lifted)
+        b.highlight(shown)
+        guard shown, let bar = b.window, let screen = bar.screen else { return }
         let frame = bar.convertToScreen(b.convert(b.bounds,to:nil))
         let size = popup.glassSize
         let bounds = screen.visibleFrame
-        let center = popup.isVisible && model.showingSettings ? popup.frame.midX : frame.midX
-        let x = min(bounds.maxX-size.width-7,max(bounds.minX+7,round(center-size.width/2)))
-        let y = min(frame.minY,bounds.maxY) - size.height - 5
+        var x = frame.midX-size.width/2
+        popup.source = nil
+        if let lifted, let offset = layout.iconCenter(lifted) {
+            let icon = NSPoint(x:frame.midX-layout.width/2+offset,y:frame.midY)
+            popup.source = Popup.Source(provider:lifted,point:icon,white:white)
+            x = icon.x-PanelView.tabCenter(lifted)
+        }
+        // Keep the panel still when changing tabs. At a screen edge the glyph
+        // travels to the actual tab, even if it cannot land directly below.
+        if !opening { x = popup.frame.midX-size.width/2 }
+        x = min(bounds.maxX-size.width-7,max(bounds.minX+7,round(x)))
+        let y = min(bar.frame.minY,bounds.maxY) - size.height - 5
         popup.placeGlass(at:NSPoint(x:x,y:y))
     }
 
     @objc private func toggle() {
         let event = NSApp.currentEvent
         let settings = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
-        if !settings && popup.isVisible { popup.orderOut(nil); return }
-        model.showingSettings = settings
-        show()
+        var selected = model.selected
+        if !settings, let b = item.button, let event, event.window === b.window, let layout = menuLayout {
+            let x = b.convert(event.locationInWindow,from:nil).x-b.bounds.midX+layout.width/2
+            if let provider = layout.service(at:max(0,x)) { selected = provider }
+        }
+        if !settings && popup.isVisible && !popup.isClosing {
+            popup.dismiss()
+            if selected == model.selected || model.showingSettings { return }
+        }
+        show(page:settings ? nil : selected)
     }
+
     private func show() {
-        model.tick()
-        position()
-        popup.makeKeyAndOrderFront(nil)
+        show(page:model.showingSettings ? nil : model.selected)
+    }
+
+    private func show(page:Provider?) {
+        popup.request(page) { [weak self] in
+            guard let self else { return }
+            if let page, page != model.selected { model.selected = page }
+            model.showingSettings = page == nil
+            model.tick()
+            update(opening:!popup.isVisible)
+            popup.present()
+        }
     }
     func windowDidResignKey(_ notification: Notification) {
         if let b = item.button, let bar = b.window,
            bar.convertToScreen(b.convert(b.bounds,to:nil)).contains(NSEvent.mouseLocation) { return }
-        popup.orderOut(nil)
+        popup.dismiss()
     }
 }
 

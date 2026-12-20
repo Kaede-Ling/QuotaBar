@@ -97,7 +97,8 @@ import SwiftUI
         let usage = MenuArtwork.groups(items).flatMap { group in
             group.enumerated().map { index, item in
                 let arc = group.count == 2 && preferences.style != .number ? (index == 0 ? "上弧" : "下弧") : nil
-                return item.detail(at:now,mode:preferences.mode,numbered:numbered.contains(item.slot.provider),arc:arc)
+                let current = isCurrent(item.slot) ? " · 命令行当前账号" : ""
+                return item.detail(at:now,mode:preferences.mode,numbered:numbered.contains(item.slot.provider),arc:arc) + current
             }
         }
         guard preferences.forecast else { return usage }
@@ -188,6 +189,29 @@ import SwiftUI
     var changed: (() -> Void)?
     private var timer: Timer?
     private var nextScan = Date.distantPast
+    private var nextIdentityScan = Date.distantPast
+    private var checkingIdentity = Set<Provider>()
+    @Published private(set) var currentIdentities: [Provider:String] = [:]
+
+    func isCurrent(_ slot:Slot) -> Bool {
+        guard let id = currentIdentities[slot.provider], !duplicate(slot) else { return false }
+        return readings[slot]?.identity == id
+    }
+
+    func setCurrentIdentity(_ id:String?, for provider:Provider) {
+        guard currentIdentities[provider] != id else { return }
+        currentIdentities[provider] = id
+        changed?()
+    }
+
+    private func checkIdentity(_ provider:Provider) {
+        guard timer != nil, !indices(provider).isEmpty, checkingIdentity.insert(provider).inserted else { return }
+        Task {
+            let id = await Task.detached(priority:.utility) { try? Clients.currentIdentity(provider) }.value
+            checkingIdentity.remove(provider)
+            setCurrentIdentity(id,for:provider)
+        }
+    }
 
     func indices(_ service: Provider) -> [Int] { accounts[service] ?? [] }
     var slots: [Slot] { indices(selected).map { Slot(selected,$0) } }
@@ -214,10 +238,10 @@ import SwiftUI
 
     func start() {
         if notifications { setNotifications(true,request:false) }
-        tick()
         timer = Timer.scheduledTimer(withTimeInterval:10, repeats:true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        tick()
     }
     func tick() {
         let previous = now
@@ -227,8 +251,13 @@ import SwiftUI
         if preferences.showTimer || preferences.forecast || notices.map(\.id) != oldNotices { changed?() }
         if now >= nextScan {
             nextScan = now.addingTimeInterval(300)
+            nextIdentityScan = now.addingTimeInterval(60)
             for service in Provider.allCases { refresh(service) }
         } else {
+            if now >= nextIdentityScan {
+                nextIdentityScan = now.addingTimeInterval(60)
+                for service in Provider.allCases { checkIdentity(service) }
+            }
             for (slot,r) in readings where r.windows.contains(where: {
                 guard let end = $0.reset else { return false }
                 return end > previous && end <= now
@@ -236,6 +265,7 @@ import SwiftUI
         }
     }
     func refresh(_ service: Provider) {
+        checkIdentity(service)
         if loginMessage?.provider == service { loginMessage = nil }
         for i in indices(service) { update(Slot(service,i)) }
     }
@@ -255,9 +285,16 @@ import SwiftUI
         var result = reading
         if let key = reading.identity {
             // A different login must not inherit this account's alias or menu selection.
-            if let saved = identities[slot.preferenceKey], saved != key {
+            let saved = identities[slot.preferenceKey]
+            if let saved, saved != key && saved != reading.legacyIdentity {
                 result = .failed(.wrongAccount)
-            } else if identities[slot.preferenceKey] == nil {
+            } else if saved != key {
+                // Move the old alias once. A later workspace with the same display
+                // name cannot inherit it from the email-based nickname table.
+                if let old = reading.legacyIdentity, let alias = nicknames.removeValue(forKey:old) {
+                    if nicknames[key] == nil { nicknames[key] = alias }
+                    defaults.set(nicknames,forKey:"accountNicknames")
+                }
                 identities[slot.preferenceKey] = key
                 defaults.set(identities,forKey:"managedIdentities")
             }
@@ -328,8 +365,13 @@ import SwiftUI
         case .success(let reading):
             guard let id = reading.identity else { return reject("无法确认账号身份") }
             let original = identities[slot.preferenceKey]
-            if let original, original != id { return reject("请登录原账号") }
-            if existing.contains(where: { $0 != slot.index && identities[Slot(service,$0).preferenceKey] == id }) {
+            if let original, original != id && original != reading.legacyIdentity { return reject("请登录原账号") }
+            // Older versions allowed the same account in multiple slots.
+            // A verified slot must still be able to renew its own authorization.
+            if original == nil && existing.contains(where: { index in
+                guard let saved = identities[Slot(service,index).preferenceKey] else { return false }
+                return saved == id || saved == reading.legacyIdentity
+            }) {
                 return reject("账号已添加")
             }
             if existing.contains(slot.index) && original == nil {
@@ -345,6 +387,7 @@ import SwiftUI
                 if showUpgradeNotice { dismissUpgradeNotice() }
             }
             accept(slot,reading)
+            checkIdentity(service)
             return true
         case .failure(.missing):
             missingTool.insert(service)

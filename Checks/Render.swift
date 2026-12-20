@@ -70,6 +70,7 @@ struct Wallpaper: View {
             add(m,.codex,"个人","Plus",[quota(300,18,93),quota(Window.week,83,6947)])
             add(m,.codex,"工作","Plus",[quota(300,100,298),quota(Window.week,96,9768)])
         }
+        regular.setCurrentIdentity(regular.readings[.init(.codex,2)]?.identity,for:.codex)
         let claude = preview(.claude), agy = preview(.agy)
         for m in [claude,settings] {
             add(m,.claude,"工作","Max",[quota(300,60,148),quota(Window.week,94,8789)])
@@ -127,10 +128,17 @@ struct Wallpaper: View {
     }
 
     static func column(_ m:Monitor,theme:ColorScheme) -> some View {
-        let image = MenuArtwork.image(m.entries,m.preferences,at:m.now,forecast:m.menuForecast)
+        let layout = MenuArtwork.layout(m.entries,m.preferences,at:m.now,forecast:m.menuForecast)
+        let raised = m.showingSettings ? nil : m.selected
+        let image = layout.image(whiteIcons:true,lifted:raised)
+        let room = (PanelView.width-layout.width)/2
+        var offset:CGFloat = 0
+        if let raised, let center = layout.iconCenter(raised) {
+            offset = min(room,max(-room,PanelView.tabCenter(raised)-room-center))
+        }
         return VStack(spacing:8) {
-            Image(nsImage:image).renderingMode(.template).foregroundStyle(.white)
-                .frame(maxWidth:.infinity).frame(height:28).background(Color.black.opacity(0.14))
+            Image(nsImage:image).renderingMode(image.isTemplate ? .template : .original).foregroundStyle(.white)
+                .offset(x:offset).frame(maxWidth:.infinity).frame(height:28).background(Color.black.opacity(0.14))
             PanelView(model:m)
                 .environment(\.colorScheme,theme)
                 .shadow(color:.black.opacity(0.18),radius:9,y:3)

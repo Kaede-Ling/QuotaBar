@@ -336,8 +336,108 @@ import SwiftUI
             }
             check(labels.contains("#100") && (style != .number || (labels.contains("#1") && labels.contains("#2"))),"explicit numbers for same names and three-digit accounts")
         }
+        // A duplicate created before 1.2 can expire in both directories.
+        for slot in [main,Monitor.Slot(.codex,4)] { duo.accept(slot,.failed(.signedOut)) }
+        duo.login = main
+        check(duo.finishLogin(main,.success(first),attempt:UUID()),"renew an existing identity even when another legacy copy expired")
+        let newSlot = Monitor.Slot(.codex,duo.addIndex)
+        duo.login = newSlot
+        check(!duo.finishLogin(newSlot,.success(first),attempt:UUID()),"reject new duplicates after legacy renewal")
+        checkWorkspaceIdentity()
+        checkCurrentAccount(bar,now:now)
         try await checkLogin()
         try checkResets()
         print("\(checks) checks passed")
+    }
+
+    static func checkWorkspaceIdentity() {
+        let name = "QuotaBar.Workspace." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:name)!
+        defer { prefs.removePersistentDomain(forName:name) }
+        let account:Object = ["email":"member@example.invalid","workspaceName":"Studio"]
+        let legacy = Parse.codex(account:account,limits:[:])
+        func sample(_ user:String,_ workspace:String,_ display:String) -> Reading {
+            var fields = account
+            fields["workspaceName"] = display
+            return Parse.codex(response:["account":fields,"userId":user,
+                "workspaceRouting":["chatgptAccountId":workspace]],limits:[:])
+        }
+        let initial = sample("alice","one","Studio")
+        let renamed = sample("alice","one","Renamed")
+        let other = sample("alice","two","Studio")
+        check(initial.identity == renamed.identity && initial.identity != other.identity &&
+              initial.identity != sample("bob","one","Studio").identity,"distinct users and workspaces, independent of display names")
+        check(Parse.codex(response:["account":account,"userId":"alice"],limits:[:]).identity == legacy.identity,
+              "missing workspace ID preserves old client compatibility")
+        let slot = Monitor.Slot(.codex)
+        let model = Monitor(defaults:prefs)
+        model.accounts[.codex] = [1,2]
+        model.accept(slot,legacy)
+        model.rename(slot,to:"工作")
+        model.accept(slot,initial)
+        model.accept(slot,renamed)
+        model.accept(.init(.codex,2),other)
+        model.setCurrentIdentity(renamed.identity,for:.codex)
+        check(model.nickname(slot) == "工作" && model.isCurrent(slot) && !model.isCurrent(.init(.codex,2)) &&
+              model.nickname(.init(.codex,2)) == nil && model.visibleSlots.count == 2,"migrate alias and match only the stable ID")
+        model.login = slot
+        check(!model.finishLogin(slot,.success(other),attempt:UUID()),"same display name cannot replace a known workspace")
+        model.login = slot
+        check(model.finishLogin(slot,.success(renamed),attempt:UUID()),"renew after a workspace rename")
+    }
+
+    static func checkCurrentAccount(_ model:Monitor,now:Date) {
+        let original = model.accounts
+        for service in Provider.allCases {
+            let slot = Monitor.Slot(service)
+            model.setCurrentIdentity(model.readings[slot]?.identity,for:service)
+            check(model.entries.contains { $0.slot == slot && $0.current },"match current \(service) account")
+            model.setCurrentIdentity("other",for:service)
+            check(!model.entries.contains(where:\.current),"unmanaged identity never highlights another account")
+        }
+        let slot = Monitor.Slot(.codex,2)
+        let entries = model.entries.filter { $0.slot == slot }
+        model.setCurrentIdentity(model.readings[slot]?.identity,for:.codex)
+        let current = model.entries.filter { $0.slot == slot }
+        check(current.count == 2 && current.allSatisfy(\.current),"both periods follow the active account")
+        check(model.menuDetails(current).allSatisfy { $0.contains("命令行当前账号") },"accessible active marker")
+        for style in MenuPreferences.Style.allCases {
+            let prefs = MenuPreferences(style:style)
+            let layout = MenuArtwork.layout(current,prefs,at:now)
+            check(!layout.accents.isEmpty && layout.width == MenuArtwork.layout(entries,prefs,at:now).width,"highlight does not reflow \(style)")
+            check(layout.service(at:layout.width-1) == .codex && layout.iconCenter(.codex) == 11,"quota opens its service")
+        }
+        let layout = MenuArtwork.layout(current,.init(),at:now)
+        check(layout.accents.count == 1,"one colored ring per pair")
+        for white in [false,true] {
+            let image = layout.image(whiteIcons:white)
+            let ctx = CGContext(data:nil,width:Int(layout.width)*2,height:40,bitsPerComponent:8,bytesPerRow:0,
+                                space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext:ctx,flipped:false)
+            ctx.scaleBy(x:2,y:2)
+            image.draw(at:.zero,from:.zero,operation:.sourceOver,fraction:1)
+            NSGraphicsContext.restoreGraphicsState()
+            var reds = [Int]()
+            for y in 0..<40 {
+                for x in Int(layout.accents.first!*2)..<ctx.width {
+                    let px = ctx.data!.advanced(by:ctx.bytesPerRow*y+x*4).assumingMemoryBound(to:UInt8.self)
+                    if px[3] > 250 && px[2] > 195 { reds.append(Int(px[0])) }
+                }
+            }
+            check(!image.isTemplate && !reds.isEmpty,"preserve the menu accent")
+            if white { check(reds.min()! < 145 && reds.max()! > 207,"white neighbors require a silver-blue gradient") }
+            else { check(reds.allSatisfy { abs($0-25)<4 },"black neighbors require dark cobalt") }
+        }
+        model.setCurrentIdentity(nil,for:.codex)
+        check(model.accounts == original && !model.entries.contains(where:\.current),"sign out clears the color, not the accounts")
+        let start = PopupPose.frame(0,closing:false), open = PopupPose.frame(1,closing:false)
+        let middle = PopupPose.frame(0.5,closing:false), end = PopupPose.frame(1,closing:true)
+        check(start.glyph == 0 && middle.glyph > 0 && middle.glyph < 1 && open.glyph == 1,"icon flies from the status item into the tab")
+        check(PopupPose.frame(0,closing:true,from:middle) == middle,"closing mid-flight starts at the visible frame")
+        let returning = PopupPose.frame(0.4,closing:true)
+        check(PopupPose.frame(0,closing:false,from:returning) == returning &&
+              PopupPose.frame(1,closing:false,from:returning) == open,"reopen without resetting icon or rows")
+        check(open.scale == 1 && end.glyph == 0 && end.opacity == 0,"close returns the icon and hides the panel")
     }
 }

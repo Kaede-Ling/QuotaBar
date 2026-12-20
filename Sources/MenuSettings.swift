@@ -7,6 +7,7 @@ struct MenuSettings: View {
     let line: Color
     let blue: Color
 
+    @Environment(\.colorScheme) private var scheme
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -53,8 +54,8 @@ struct MenuSettings: View {
     private var preview: some View {
         let entries = model.entries
         let labels = model.menuDetails(entries)
-        let image = MenuArtwork.image(entries,model.preferences,at:model.now,forecast:model.menuForecast)
-        return Image(nsImage:image).renderingMode(.template)
+        let image = MenuArtwork.image(entries,model.preferences,at:model.now,forecast:model.menuForecast,whiteIcons:scheme == .dark)
+        return Image(nsImage:image).renderingMode(image.isTemplate ? .template : .original)
             .frame(maxWidth:.infinity).frame(height:48)
             .accessibilityLabel("菜单栏预览")
             .accessibilityValue(labels.joined(separator:"，"))

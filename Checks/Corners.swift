@@ -48,11 +48,28 @@ import ScreenCaptureKit
                     try await verifyAccounts(popup,model:model)
                 }
                 popup.orderOut(nil)
+                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    try await verifyHandoff(popup,model:model)
+                }
                 prefs.removePersistentDomain(forName:domain)
                 exit(0)
             } catch { print(error); exit(1) }
         }
         app.run()
+    }
+    static func verifyHandoff(_ popup:Popup,model:Monitor) async throws {
+        model.selected = .codex
+        model.showingSettings = false
+        popup.placeGlass(at:NSPoint(x:120,y:90))
+        popup.orderBack(nil)
+        popup.dismiss()
+        var opened:[Provider] = []
+        popup.request(.claude) { opened.append(.claude) }
+        guard opened.isEmpty && popup.isClosing else { throw ReadIssue.badData }
+        popup.request(.agy) { opened.append(.agy) }
+        try await Task.sleep(for:.milliseconds(420))
+        guard opened == [.agy] && !popup.isVisible else { throw ReadIssue.badData }
+        print("Changing services waits for the first icon to return")
     }
     // An isolated window capture cannot tell whether colors behind the panel
     // actually come through. Compare two patches from a second, known window.

@@ -87,5 +87,39 @@ extension Verify {
         while old.login != nil || !old.busy.isEmpty { try await Task.sleep(for:.milliseconds(20)) }
         check(old.indices(.claude) == [1] && old.timeLabel == "账号已添加" && old.showUpgradeNotice &&
               Clients.profile(.claude,2,oldPrefs) == nil,"reject a duplicate that finishes ahead of the first refresh")
+
+        // The default client may report identity, but must never be asked to
+        // log in, export credentials, or read usage for the current marker.
+        let identityOnly = #"""
+        #!/bin/bash
+        set -eu
+        case "$(basename "$0") $*" in
+            'codex app-server --listen stdio://')
+                test -z "${CODEX_HOME+x}"
+                while IFS= read -r request; do
+                    case "$request" in
+                        *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
+                        *'"initialized"'*) ;;
+                        *'"refreshToken":false'*)
+                            echo '{"id":3,"result":{"account":{"type":"chatgpt","email":"a@example.invalid","workspaceName":"team"}}}' ;;
+                        *) touch "$HOME/unexpected"; exit 1 ;;
+                    esac
+                done ;;
+            'claude auth status --json')
+                test -z "${CLAUDE_CONFIG_DIR+x}"
+                echo '{"loggedIn":true,"authMethod":"claude.ai","email":"a@example.invalid","orgId":"team"}' ;;
+            'agy login --status') echo "Signed in as a@example.invalid (Google OAuth)." ;;
+            *) touch "$HOME/unexpected"; exit 1 ;;
+        esac
+        """#
+        for provider in Provider.allCases {
+            let executable = bin.appending(path:provider.tool)
+            try identityOnly.write(to:executable,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:executable.path)
+            let expected = Reading(plan:nil,windows:[]).identifying(provider,email:account,workspace:provider == .agy ? nil:"team")
+            let actual = try Clients.currentIdentity(provider)
+            check(actual == expected.identity && actual != nil,"default client reports only \(provider) identity")
+        }
+        check(!fm.fileExists(atPath:root.appending(path:"unexpected").path),"no default quota or login command")
     }
 }

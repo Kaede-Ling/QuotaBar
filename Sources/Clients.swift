@@ -7,7 +7,7 @@ private final class Child {
     private let output = Pipe()
     private var pending = Data()
 
-    init(_ provider: Provider, args: [String], home: URL, seconds: Int = 30, terminal: FileHandle? = nil) throws {
+    init(_ provider: Provider, args: [String], home: URL?, seconds: Int = 30, terminal: FileHandle? = nil) throws {
         let fm = FileManager.default
         let user = fm.homeDirectoryForCurrentUser.path
         let paths = [user + "/.local/bin","/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]
@@ -20,7 +20,7 @@ private final class Child {
         env["PATH"] = paths.joined(separator: ":")
         env["LANG"] = "en_US.UTF-8"
         env["TERM"] = terminal == nil ? "dumb" : "xterm-256color"
-        env[provider.profileVariable] = home.path
+        if let home { env[provider.profileVariable] = home.path }
         task.environment = env
         task.currentDirectoryURL = fm.temporaryDirectory
         task.standardError = terminal ?? .nullDevice
@@ -129,11 +129,55 @@ enum Clients {
         return try provider == .claude ? claude(at:home) : antigravity(at:home)
     }
 
+    // A default client is asked only who is signed in. It never enters the
+    // managed login or quota paths, even when no local identity is available.
+    static func currentIdentity(_ provider:Provider) throws -> String? {
+        switch provider {
+        case .codex:
+            let client = try Child(.codex,args:["app-server","--listen","stdio://"],home:nil,seconds:10)
+            defer { client.stop() }
+            try initialize(client)
+            return Parse.codex(response:try codexAccount(client),limits:[:]).identity
+        case .claude:
+            return Parse.claude(auth:try claudeAccount(at:nil),usage:"",now:Date()).identity
+        case .agy:
+            return Reading(plan:nil,windows:[]).identifying(.agy,email:try antigravityAccount(at:nil)).identity
+        }
+    }
+
+    private static func initialize(_ client:Child) throws {
+        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.2.0"]])
+        try client.send(["method":"initialized","params":[:]])
+    }
+
+    private static func codexAccount(_ client:Child) throws -> Object {
+        let auth = try client.request(3,"account/read",params:["refreshToken":false])
+        guard let acct = auth["account"] as? Object else { throw ReadIssue.signedOut }
+        guard (acct["type"] as? String)?.lowercased().hasPrefix("chatgpt") == true else { throw ReadIssue.unsupported }
+        return auth
+    }
+
+    private static func claudeAccount(at home:URL?) throws -> Object {
+        let status = try Child(.claude,args:["auth","status","--json"],home:home,seconds:home == nil ? 10 : 30)
+        let text = try status.finish()
+        guard status.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
+        let auth = try Parse.object(text)
+        guard auth["loggedIn"] as? Bool == true else { throw ReadIssue.signedOut }
+        guard auth["authMethod"] as? String == "claude.ai" else { throw ReadIssue.unsupported }
+        return auth
+    }
+
+    private static func antigravityAccount(at home:URL?) throws -> String? {
+        let status = try Child(.agy,args:["login","--status"],home:home,seconds:home == nil ? 10 : 30)
+        let text = try status.finish()
+        guard status.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
+        return Parse.antigravityEmail(String(decoding:text,as:UTF8.self))
+    }
+
     static func codex(at location: URL, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
         let client = try Child(.codex, args:["app-server","--listen","stdio://"], home:location, seconds: login == nil ? 30 : 300)
         defer { client.stop() }
-        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.2.0"]])
-        try client.send(["method":"initialized","params":[:]])
+        try initialize(client)
         if let login {
             let answer = try client.request(2,"account/login/start",params:["type":"chatgpt"])
             guard let raw = answer["authUrl"] as? String, let url = URL(string:raw),
@@ -143,24 +187,20 @@ enum Clients {
             login(url)
             try client.awaitLogin(loginID)
         }
-        let auth = try client.request(3,"account/read",params:["refreshToken":false])
-        guard let acct = auth["account"] as? Object else { throw ReadIssue.signedOut }
-        guard (acct["type"] as? String)?.lowercased().hasPrefix("chatgpt") == true else { throw ReadIssue.unsupported }
+        let response = try codexAccount(client)
         do {
             let limits = try client.request(4,"account/rateLimits/read")
-            return Parse.codex(account:acct,limits:limits)
+            return Parse.codex(response:response,limits:limits)
         } catch {
             // The sign-in was verified even if the separate quota request failed.
-            var reading = Parse.codex(account:acct,limits:[:])
+            var reading = Parse.codex(response:response,limits:[:])
             reading.issue = error as? ReadIssue ?? .unavailable
             return reading
         }
     }
 
     static func claude(at home:URL) throws -> Reading {
-        let auth = try Parse.object(Child.call(.claude, ["auth","status","--json"],at:home))
-        guard auth["loggedIn"] as? Bool == true else { throw ReadIssue.signedOut }
-        guard auth["authMethod"] as? String == "claude.ai" else { throw ReadIssue.unsupported }
+        let auth = try claudeAccount(at:home)
         do {
             let bytes = try Child.call(.claude, ["--safe-mode","--strict-mcp-config","--settings",
                 #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#, "--no-session-persistence","/usage"],at:home)
@@ -173,10 +213,7 @@ enum Clients {
     }
 
     static func antigravity(at home:URL) throws -> Reading {
-        let status = try Child(.agy,args:["login","--status"],home:home)
-        let text = try status.finish()
-        guard status.task.terminationStatus == 0 else { throw ReadIssue.signedOut }
-        let email = Parse.antigravityEmail(String(decoding:text,as:UTF8.self))
+        let email = try antigravityAccount(at:home)
         let reading: Reading
         do { reading = try antigravityQuota(at:home) }
         catch { reading = .failed(error as? ReadIssue ?? .unavailable) }

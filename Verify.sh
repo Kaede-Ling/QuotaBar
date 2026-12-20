@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/Toolchain.sh"
 work="$(mktemp -d "${TMPDIR:-/tmp}/QuotaBar.XXXXXXXX")"
 if [ "${1:-}" != "--corners" ]; then trap 'rm -rf "$work"' EXIT; fi
-swiftc "${flags[@]}" -warnings-as-errors Sources/{Quota,Clients,Resets,Monitor,ServiceIcons,MenuBar,Panel,MenuSettings}.swift Checks/{Verify,ResetChecks,LoginChecks}.swift -o "$work/verify"
+swiftc "${flags[@]}" -warnings-as-errors Sources/{Quota,Clients,Resets,Monitor,ServiceIcons,MenuBar,Panel,Popup,MenuSettings}.swift Checks/{Verify,ResetChecks,LoginChecks}.swift -o "$work/verify"
 mkdir "$work/home"
 home="$(cd "$work/home" && pwd -P)"
 HOME="$home" CFFIXED_USER_HOME="$home" "$work/verify" "$home"
@@ -14,7 +14,7 @@ if [ "${1:-}" = "--live" ]; then
     "$work/isolation"
 fi
 if [ "${1:-}" = "--corners" ]; then
-    swiftc "${flags[@]}" Sources/{Quota,Clients,Resets,Monitor,ServiceIcons,MenuBar,Panel,MenuSettings}.swift Checks/Corners.swift -o "$work/corners"
+    swiftc "${flags[@]}" Sources/{Quota,Clients,Resets,Monitor,ServiceIcons,MenuBar,Panel,Popup,MenuSettings}.swift Checks/Corners.swift -o "$work/corners"
     "$work/corners" "$work"
     echo "$work"
 fi

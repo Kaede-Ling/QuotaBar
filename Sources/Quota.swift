@@ -147,6 +147,7 @@ struct Reading: Sendable {
     let windows: [Window]
     var email: String? = nil
     var identity: String? = nil
+    var legacyIdentity: String? = nil
     var issue: ReadIssue? = nil
     var summary: Window? {
         windows.first(where: { $0.minutes == Window.week && $0.used != nil }) ?? windows.first { $0.used != nil }
@@ -174,6 +175,20 @@ enum Parse {
     static func number(_ value: Any?) -> Double? {
         guard let v = value as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() else { return nil }
         return v.doubleValue
+    }
+
+    static func codex(response:Object,limits:Object) -> Reading {
+        guard let account = response["account"] as? Object else { return .failed(.signedOut) }
+        var result = codex(account:account,limits:limits)
+        // Workspace names can change or collide. Older clients do not always
+        // return the user/workspace pair; retain their existing key in that case.
+        guard let user = response["userId"] as? String, !user.isEmpty,
+              let route = response["workspaceRouting"] as? Object,
+              let workspace = route["chatgptAccountId"] as? String, !workspace.isEmpty else { return result }
+        result.legacyIdentity = result.identity
+        let key = "codex\u{0}" + user + "\u{0}" + workspace
+        result.identity = Data(SHA256.hash(data:Data(key.utf8))).base64EncodedString()
+        return result
     }
 
     static func codex(account: Object, limits: Object) -> Reading {

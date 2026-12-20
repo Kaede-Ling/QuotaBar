@@ -69,6 +69,7 @@ struct MenuEntry {
     let nickname: String?
     let period: String
     let window: Window?
+    var current = false
 
     var shortAccount: String {
         guard let nickname else { return "#\(slot.index)" }
@@ -180,11 +181,11 @@ extension Monitor {
             let selected = pins(for:slot)
             let alias = nickname(slot)
             if preferences.selected[slot.preferenceKey] == nil && selected.isEmpty && readings[slot]?.issue != nil {
-                return [MenuEntry(slot:slot,group:"",nickname:alias,period:"",window:nil)]
+                return [MenuEntry(slot:slot,group:"",nickname:alias,period:"",window:nil,current:isCurrent(slot))]
             }
             return choices(for:slot).filter(selected.contains).map { pin in
                 let window = visibleWindows(slot).first { $0.used != nil && MenuPreferences.Pin($0) == pin }
-                return MenuEntry(slot:slot,group:pin.group,nickname:alias,period:pin.period,window:window)
+                return MenuEntry(slot:slot,group:pin.group,nickname:alias,period:pin.period,window:window,current:isCurrent(slot))
             }
         }
     }
@@ -256,6 +257,67 @@ extension Monitor {
         let parts: [(Part,CGFloat)]
         let width: CGFloat
         let visibleCount: Int
+        let accents: Set<CGFloat>
+
+        func iconCenter(_ service:Provider) -> CGFloat? {
+            for (part,x) in parts {
+                if case .icon(let item,_) = part, item == service { return x + part.width/2 }
+            }
+            return nil
+        }
+
+        func service(at x:CGFloat) -> Provider? {
+            for (part,start) in parts.reversed() where x >= start {
+                if case .text(let text,true,_,_) = part, text.hasPrefix("+") { return nil }
+                if case .icon(let service,_) = part { return service }
+            }
+            return nil
+        }
+
+        func image(whiteIcons:Bool, lifted:Provider? = nil) -> NSImage {
+            guard !parts.isEmpty else {
+                return NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:"QuotaBar")!
+            }
+            let template = accents.isEmpty
+            let image = NSImage(size:NSSize(width:width,height:20),flipped:false) { _ in
+                let ctx = NSGraphicsContext.current!.cgContext
+                for (part,x) in parts {
+                    let accent = accents.contains(x)
+                    let rect = NSRect(x:x,y:-1,width:part.width,height:22)
+                    ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+                    if case .icon(let service,_) = part, service == lifted {
+                        let path = NSBezierPath()
+                        path.move(to:.init(x:rect.midX-4.5,y:8))
+                        path.line(to:.init(x:rect.midX,y:12.5))
+                        path.line(to:.init(x:rect.midX+4.5,y:8))
+                        path.lineCapStyle = .round
+                        path.lineJoinStyle = .round
+                        path.lineWidth = 1.6
+                        NSColor.black.setStroke()
+                        path.stroke()
+                    } else {
+                        part.draw(at:x)
+                    }
+                    if accent && whiteIcons {
+                        ctx.saveGState()
+                        ctx.setBlendMode(.sourceIn)
+                        let gradient = CGGradient(colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!,
+                            colorComponents:[228/255,245/255,1,1, 128/255,179/255,1,1],locations:nil,count:2)!
+                        ctx.drawLinearGradient(gradient,start:.init(x:x+rect.width*0.25,y:15.5),
+                            end:.init(x:x+rect.width*0.7,y:5.5),options:[.drawsBeforeStartLocation,.drawsAfterEndLocation])
+                        ctx.restoreGState()
+                    } else if !template {
+                        let blue = NSColor(srgbRed:25/255,green:85/255,blue:203/255,alpha:1)
+                        (accent ? blue : whiteIcons ? NSColor.white : NSColor.black).setFill()
+                        rect.fill(using:.sourceAtop)
+                    }
+                    ctx.endTransparencyLayer()
+                }
+                return true
+            }
+            image.isTemplate = template
+            return image
+        }
     }
 
     static func layout(_ entries:[MenuEntry], _ prefs:MenuPreferences, at now:Date, forecast:MenuForecast? = nil) -> Layout {
@@ -289,13 +351,15 @@ extension Monitor {
         var items = [(Part,CGFloat)]()
         var x: CGFloat = 0
         var visible = 0
-        func add(_ p:Part, gap:CGFloat) {
+        var accents = Set<CGFloat>()
+        func add(_ p:Part, gap:CGFloat,accent:Bool = false) {
             if !items.isEmpty { x += gap }
+            if accent { accents.insert(x) }
             items.append((p,x))
             x += p.width
         }
-        func label(_ text:String,gap:CGFloat) {
-            if !text.isEmpty { add(.text(text,bold:false,narrow:compact),gap:gap) }
+        func label(_ text:String,gap:CGFloat,accent:Bool = false) {
+            if !text.isEmpty { add(.text(text,bold:false,narrow:compact),gap:gap,accent:accent) }
         }
         if let forecast { label(forecast,gap:0) }
         if prefs.showLabel && !entries.isEmpty { label(prefs.mode.title,gap:7) }
@@ -314,7 +378,7 @@ extension Monitor {
                 let group = entry.group.replacingOccurrences(of:" / ",with:"/")
                 label(String(group.prefix(compact ? 6 : 14)) + (group.count > (compact ? 6 : 14) ? "…" : ""),gap:4)
             }
-            if !showRing || slot.index >= 100 { label("#\(slot.index)",gap:5) }
+            if !showRing || slot.index >= 100 { label("#\(slot.index)",gap:5,accent:entry.current) }
             if prefs.showNames && entry.nickname != nil && !compact { label(entry.shortAccount,gap:5) }
             if set.count == 1 && (!sameGroup || previous?.count != 1 || previous?.first?.unit != entry.unit) {
                 label(entry.unit,gap:4)
@@ -322,22 +386,23 @@ extension Monitor {
             if showRing {
                 let value = entry.window?.percent(prefs.mode)
                 if set.count == 2 {
-                    add(.split(slot.index,value,set[1].window?.percent(prefs.mode)),gap:compact ? 3:5)
+                    add(.split(slot.index,value,set[1].window?.percent(prefs.mode)),gap:compact ? 3:5,accent:entry.current)
                 } else {
-                    add(.ring(slot.index,value),gap:compact ? 3:5)
+                    add(.ring(slot.index,value),gap:compact ? 3:5,accent:entry.current)
                 }
             }
             for item in set {
                 let timer = prefs.showTimer ? item.timer(at:now) : nil
                 if set.count == 2 && (showValue || timer != nil) { label(item.unit,gap:4) }
                 if showValue {
-                    add(.text(item.window?.value(prefs.mode) ?? "—",bold:true,size:compact ? 11.5:12,narrow:compact),gap:3)
+                    add(.text(item.window?.value(prefs.mode) ?? "—",bold:true,size:compact ? 11.5:12,narrow:compact),gap:3,accent:entry.current && !showRing)
                 }
                 if let timer { add(.text(timer,bold:false,size:10.5),gap:3) }
             }
             let remaining = entries.count - visible - set.count
             let reserve: CGFloat = remaining > 0 ? Part.text("+\(remaining)",bold:true).width + 8 : 0
             if x + reserve > 322 {
+                accents = accents.filter { $0 < start }
                 items.removeLast(items.count-n)
                 x = start
                 add(.text("+\(entries.count-visible)",bold:true),gap:8)
@@ -345,20 +410,11 @@ extension Monitor {
             }
             visible += set.count
         }
-        return Layout(parts:items,width:x,visibleCount:visible)
+        return Layout(parts:items,width:x,visibleCount:visible,accents:accents)
     }
 
-    static func image(_ entries:[MenuEntry], _ prefs:MenuPreferences, at now:Date, forecast:MenuForecast? = nil) -> NSImage {
-        if entries.isEmpty && forecast == nil {
-            return NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:"QuotaBar")!
-        }
-        let result = layout(entries,prefs,at:now,forecast:forecast)
-        let parts = result.parts
-        let image = NSImage(size:NSSize(width:result.width,height:20),flipped:false) { _ in
-            for (part,offset) in parts { part.draw(at:offset) }
-            return true
-        }
-        image.isTemplate = true
-        return image
+    static func image(_ entries:[MenuEntry], _ prefs:MenuPreferences, at now:Date, forecast:MenuForecast? = nil,
+                      whiteIcons:Bool = false) -> NSImage {
+        layout(entries,prefs,at:now,forecast:forecast).image(whiteIcons:whiteIcons)
     }
 }

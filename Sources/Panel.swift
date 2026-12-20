@@ -26,6 +26,17 @@ private struct TipBubble:Shape {
 struct PanelView: View {
     @ObservedObject var model: Monitor
     var fillsWindow = false
+    var flying:Provider?
+    var landing:Double = 1
+    var rowOpacity:Double = 1
+
+    static let inset:CGFloat = 19, titleHeight:CGFloat = 54
+    static let tabWidth:CGFloat = 43, tabGap:CGFloat = 2, tabInset:CGFloat = 3
+    static func tabCenter(_ provider:Provider) -> CGFloat {
+        let after = Provider.allCases.reversed().prefix { $0 != provider }.count
+        return width - inset - tabInset - tabWidth/2 - CGFloat(after)*(tabWidth+tabGap)
+    }
+    static func iconSize(_ provider:Provider) -> CGFloat { provider == .codex ? 23:18 }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -94,10 +105,10 @@ struct PanelView: View {
             Text(model.selected.rawValue)
                 .font(.system(size:18,weight:.bold))
             Spacer()
-            HStack(spacing:2) {
+            HStack(spacing:Self.tabGap) {
                 ForEach(Provider.allCases,id:\.self) { item in
                     let active = item == model.selected
-                    let size:CGFloat = item == .codex ? 23:18
+                    let size = Self.iconSize(item)
                     Button {
                         guard !active else { return }
                         forward = Provider.allCases.prefix(while:{ $0 != item }).contains(model.selected)
@@ -105,21 +116,23 @@ struct PanelView: View {
                     } label: {
                         Image(nsImage:ServiceIcons.image(item,dark:dark))
                             .resizable().scaledToFit().frame(width:size,height:size)
-                            .frame(width:43,height:28)
+                            .opacity(flying == item ? 0 : 1)
+                            .frame(width:Self.tabWidth,height:28)
                             .background {
                                 if active {
                                     RoundedRectangle(cornerRadius:10,style:.continuous)
                                         .fill(dark ? Color.white.opacity(0.20):Color.white.opacity(0.88))
                                         .shadow(color:.black.opacity(0.15),radius:2,y:1)
+                                        .opacity(flying == item ? landing : 1)
                                 }
                             }.contentShape(Rectangle())
                     }.buttonStyle(.plain).help(item.rawValue)
                         .accessibilityLabel(Text(verbatim:item.rawValue))
                         .accessibilityAddTraits(active ? .isSelected : [])
                 }
-            }.padding(3)
+            }.padding(Self.tabInset)
              .background(ink.opacity(dark ? 0.1:0.09),in:RoundedRectangle(cornerRadius:14,style:.continuous))
-        }.frame(height:54)
+        }.frame(height:Self.titleHeight)
     }
 
     private func value(_ w: Window, widest:String) -> some View {
@@ -450,6 +463,7 @@ struct PanelView: View {
                         ScrollView { LazyVStack(spacing:0) { rows } }.scrollClipDisabled().frame(height:510)
                     } else { VStack(spacing:0) { rows } }
                 }
+                .opacity(rowOpacity)
                 .id(model.selected)
                 .transition(pageTransition(from:forward ? 32 : -32))
             }
@@ -473,7 +487,7 @@ struct PanelView: View {
             }
         }.font(.system(size:13,weight:.medium)).foregroundStyle(ink)
             .animation(motion,value:model.showingSettings)
-            .padding(.horizontal,19).frame(width:Self.width,height:fillsWindow ? nil : height,alignment:.top)
+            .padding(.horizontal,Self.inset).frame(width:Self.width,height:fillsWindow ? nil : height,alignment:.top)
             .frame(minHeight:0,maxHeight:fillsWindow ? .infinity : nil,alignment:.top)
             .background {
                 if reduceTransparency { outline.fill(Color(nsColor:.windowBackgroundColor)) }
@@ -487,66 +501,5 @@ struct PanelView: View {
             }
             .clipShape(outline)
             .shadow(color:.black.opacity(0.17),radius:8,x:0,y:8)
-    }
-}
-
-// Keep the native window rectangular and transparent. Only the glass casts a shadow.
-final class Popup: NSPanel {
-    private let model: Monitor
-    private var page: Provider?
-    private static let side: CGFloat = 26, top: CGFloat = 5, bottom: CGFloat = 32
-    var glassSize: NSSize { NSSize(width:PanelView.width,height:PanelView(model:model).height) }
-
-    init(model: Monitor) {
-        self.model = model
-        super.init(contentRect:.zero,styleMask:[.nonactivatingPanel,.borderless],backing:.buffered,defer:false)
-        isOpaque = false
-        backgroundColor = .clear
-        isReleasedWhenClosed = false
-        hasShadow = false
-        level = .popUpMenu
-        collectionBehavior = [.transient,.moveToActiveSpace,.fullScreenAuxiliary]
-        hidesOnDeactivate = false
-        animationBehavior = .none
-        let host = NSHostingView(rootView:PanelView(model:model,fillsWindow:true)
-            .padding(.horizontal,Self.side).padding(.top,Self.top).padding(.bottom,Self.bottom))
-        host.sizingOptions = []
-        contentView = host
-    }
-
-    func placeGlass(at origin: NSPoint) {
-        let size = glassSize
-        let target = NSRect(x:origin.x-Self.side,y:origin.y-Self.bottom,
-                            width:size.width+Self.side*2,height:size.height+Self.top+Self.bottom)
-        let next = model.showingSettings ? nil : model.selected
-        let switching = page != next
-        page = next
-        if isVisible && switching && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = PanelView.transitionDuration
-                context.timingFunction = CAMediaTimingFunction(name:.easeInEaseOut)
-                animator().setFrame(target,display:true)
-            }
-        } else {
-            setFrame(target,display:true)
-        }
-    }
-
-    override var canBecomeKey: Bool { true }
-    override func orderOut(_ sender: Any?) {
-        model.editingAccount = nil
-        super.orderOut(sender)
-    }
-    override func cancelOperation(_ sender: Any?) {
-        if model.editingAccount != nil { model.editingAccount = nil }
-        else if model.showingSettings { model.showingSettings = false }
-        else { orderOut(nil) }
-    }
-    override func sendEvent(_ event:NSEvent) {
-        if event.type == .leftMouseDown || event.type == .rightMouseDown {
-            let face = NSRect(origin:NSPoint(x:Self.side,y:Self.bottom),size:glassSize)
-            if !face.contains(event.locationInWindow) { orderOut(nil); return }
-        }
-        super.sendEvent(event)
     }
 }
