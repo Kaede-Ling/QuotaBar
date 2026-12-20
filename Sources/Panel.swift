@@ -41,14 +41,12 @@ struct PanelView: View {
     func accent(_ value: Double) -> Color {
         value > 75 ? Color(rgb:dark ? 0xFFCE70 : 0xF88C1E) : blue
     }
-    var widest: String {
-        model.slots.flatMap(model.visibleWindows).filter { $0.used != nil }.map { $0.value(mode) }.max(by: { $0.count < $1.count }) ?? "0%"
-    }
     var rowsHeight: CGFloat {
-        CGFloat(model.activeNotices.count) * Self.noticeHeight + model.slots.map { slot in
+        CGFloat(model.activeNotices.count) * Self.noticeHeight + (model.slots.isEmpty ? 82 : 0) + model.slots.map { slot in
             let windows = model.visibleWindows(slot)
             if windows.isEmpty { return CGFloat(82) }
-            return windows.reduce(slot.provider == .codex ? 0 : Self.headerHeight) { $0 + Self.rowHeight($1) }
+            let spacing = Self.headerHeight + (slot.provider == .codex ? CGFloat(windows.count - 1) * 5 : 0)
+            return windows.reduce(spacing) { $0 + Self.rowHeight($1) }
         }.reduce(0,+)
     }
     static func rowHeight(_ w: Window) -> CGFloat {
@@ -57,39 +55,44 @@ struct PanelView: View {
     }
     var height: CGFloat { model.showingSettings ? MenuSettings.height(for:model) : min(rowsHeight, 510) + 104 }
     private var tabs: some View {
-        HStack(spacing:0) {
-            ForEach(Provider.allCases,id:\.self) { p in
-                let active = p == model.selected
-                Button {
-                    guard !active else { return }
-                    forward = Provider.allCases.prefix(while:{ $0 != p }).contains(model.selected)
-                    model.selected = p
-                } label: {
-                    Text(p.rawValue)
-                        .font(.system(size:14, weight:active ? .bold : .medium))
-                        .foregroundStyle(active ? ink : muted)
-                        .frame(maxWidth:.infinity).frame(height:54)
-                        .overlay(alignment:.bottom) {
-                            if active {
-                                Capsule().fill(blue).frame(width:25,height:3)
-                                    .matchedGeometryEffect(id:"selected",in:tabMarker)
-                            }
-                        }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
-            }
-        }.frame(height:54).padding(.horizontal,-9)
-            .animation(motion,value:model.selected)
+        HStack {
+            Text(model.selected.rawValue).font(.system(size:18,weight:.bold))
+                .lineLimit(1).minimumScaleFactor(0.9)
+            Spacer(minLength:6)
+            HStack(spacing:1) {
+                ForEach(model.services,id:\.self) { provider in
+                    let active = provider == model.selected
+                    Button {
+                        guard !active else { return }
+                        forward = model.services.prefix(while:{ $0 != provider }).contains(model.selected)
+                        model.selected = provider
+                    } label: {
+                        Image(nsImage:provider.symbol()).renderingMode(.original)
+                            .frame(width:44,height:28)
+                            .background {
+                                if active {
+                                    Capsule().fill(ink.opacity(0.10))
+                                        .matchedGeometryEffect(id:"selected",in:tabMarker)
+                                }
+                            }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(provider.rawValue)
+                        .accessibilityLabel(provider.rawValue)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }.padding(3).background(ink.opacity(0.065),in:Capsule())
+        }.frame(height:54).animation(motion,value:model.selected)
     }
 
-    private func value(_ w: Window, widest:String) -> some View {
+    private func value(_ w: Window) -> some View {
         HStack(alignment:.firstTextBaseline,spacing:4) {
             if let used = w.used {
                 Text(mode.title).font(.system(size:13,weight:.medium)).foregroundStyle(muted)
                     .overlay(alignment:.leading) {
                         Circle().fill(accent(used)).frame(width:6,height:6).offset(x:-11)
                     }.padding(.leading,11)
-                Text(widest).hidden().overlay(alignment:.trailing) { Text(w.value(mode)) }
+                Text(w.value(mode))
                     .font(.system(size:15,weight:.bold,design:.rounded)).monospacedDigit()
+                    .frame(width:48,alignment:.trailing)
             } else {
                 Text("可用").font(.system(size:13,weight:.medium)).foregroundStyle(muted)
                 Text(w.value(mode)).font(.system(size:15,weight:.bold)).monospacedDigit()
@@ -134,13 +137,17 @@ struct PanelView: View {
     }
 
     private func accountName(_ slot:Monitor.Slot) -> some View {
-        let title = model.nickname(slot) ?? slot.title
+        let title = model.nickname(slot) ?? model.accountTitle(slot)
         let editable = model.readings[slot]?.identity != nil
         return Button {
             draftName = model.nickname(slot) ?? ""
             model.editingAccount = slot
         } label: {
             HStack(spacing:5) {
+                if slot.provider == .codex {
+                    Text("\(model.number(slot))").font(.system(size:11,weight:.bold))
+                        .frame(width:18,height:18).background(blue.opacity(0.12),in:Circle())
+                }
                 Text(verbatim:title).font(.system(size:15,weight:.semibold)).lineLimit(1)
                 if editable {
                     Image(systemName:"pencil").font(.system(size:12,weight:.medium))
@@ -158,7 +165,7 @@ struct PanelView: View {
 
     private func nameEditor(_ slot:Monitor.Slot) -> some View {
         HStack(spacing:6) {
-            TextField(slot.title,text:$draftName)
+            TextField(model.accountTitle(slot),text:$draftName)
                 .textFieldStyle(.roundedBorder).controlSize(.small).padding(.horizontal,3)
                 .frame(height:21)
                 .accessibilityLabel("账号称呼")
@@ -184,33 +191,25 @@ struct PanelView: View {
                 Text(plan).lineLimit(1).foregroundStyle(muted).help(plan)
             }
             Spacer(minLength:0)
+            if model.isCurrent(slot) {
+                Label("当前使用",systemImage:"terminal")
+                    .font(.system(size:12,weight:.semibold)).foregroundStyle(blue).fixedSize()
+            }
         }
     }
 
-    private func row(_ w: Window, slot: Monitor.Slot, first: Bool, widest:String) -> some View {
-        let codex = slot.provider == .codex
-        let editing = codex && first && model.editingAccount == slot
-        return VStack(spacing:5) {
+    private func row(_ w: Window) -> some View {
+        VStack(spacing:5) {
             HStack(alignment:.firstTextBaseline,spacing:6) {
-                if editing {
-                    nameEditor(slot)
-                } else if codex {
-                    if first { accountName(slot) }
-                    let extra = [first ? model.readings[slot]?.plan : nil, w.group.isEmpty ? nil : w.group, w.period]
-                        .compactMap { $0 }.joined(separator:" · ")
-                    Text(extra).font(.system(size:13)).foregroundStyle(ink.opacity(dark ? 0.82 : 0.72))
-                        .help(extra).layoutPriority(1)
-                } else {
-                    Text(w.group.isEmpty ? w.period : w.group).font(.system(size:15,weight:.semibold))
-                    if !w.group.isEmpty { Text(w.period).foregroundStyle(muted).fixedSize() }
-                }
+                Text(w.group.isEmpty ? w.period : w.group).font(.system(size:15,weight:.semibold))
+                if !w.group.isEmpty { Text(w.period).foregroundStyle(muted).fixedSize() }
                 Spacer(minLength:3)
-                value(w,widest:widest)
+                value(w)
             }.lineLimit(1).minimumScaleFactor(0.88).frame(height:21)
             if let used = w.used, let percent = w.percent(mode) { bar(w,percent:percent,color:accent(used)) }
             else { resetLine(w) }
         }.frame(height:Self.rowHeight(w))
-            .accessibilityElement(children:codex && first ? .contain : .combine)
+            .accessibilityElement(children:.combine)
     }
 
     private static let noticeHeight: CGFloat = 76
@@ -267,8 +266,10 @@ struct PanelView: View {
     }
 
     @ViewBuilder private var rows: some View {
-        let widthLabel = widest
         ForEach(model.activeNotices) { resetCard($0) }
+        if model.slots.isEmpty {
+            Text("登录 Codex 后即可查看剩余额度").foregroundStyle(muted).frame(height:82)
+        }
         ForEach(model.slots,id:\.self) { slot in
             VStack(spacing:0) {
                 let windows = model.visibleWindows(slot)
@@ -288,12 +289,11 @@ struct PanelView: View {
                         }
                     }.lineLimit(1).frame(height:82)
                 } else {
-                    if slot.provider != .codex {
-                        HStack(alignment:.firstTextBaseline,spacing:6) { accountHeader(slot) }
-                            .frame(height:Self.headerHeight,alignment:.bottom)
-                    }
+                    HStack(alignment:.firstTextBaseline,spacing:6) { accountHeader(slot) }
+                        .frame(height:Self.headerHeight,alignment:.bottom)
                     ForEach(windows.indices,id:\.self) { j in
-                        row(windows[j],slot:slot,first:j == 0,widest:widthLabel)
+                        row(windows[j])
+                            .padding(.top,slot.provider == .codex && j > 0 ? 5 : 0)
                     }
                 }
             }
@@ -302,15 +302,23 @@ struct PanelView: View {
 
     private var footer: some View {
         HStack(spacing:12) {
-            if model.slots.count == 1 {
+            if model.slots.isEmpty || (model.selected != .codex && model.slots.count == 1) {
                 Button { model.connect(model.addIndex) } label: {
-                    Label("添加账号",systemImage:"person.badge.plus")
+                    Label(model.slots.isEmpty ? "登录主账号" : "添加账号",systemImage:"person.badge.plus")
                 }.disabled(model.login != nil)
             } else {
                 Menu {
                     Button("添加账号") { model.connect(model.addIndex) }
-                    ForEach(model.slots.dropFirst(),id:\.self) { slot in
-                        Button("重新登录 · " + (model.nickname(slot) ?? slot.title)) { model.connect(slot.index) }
+                    if model.selected == .codex {
+                        ForEach(model.slots.dropFirst(),id:\.self) { slot in
+                            Button("设为主账号 · " + (model.nickname(slot) ?? model.accountTitle(slot))) {
+                                model.makePrimary(slot)
+                            }.disabled(model.duplicate(slot) || model.login != nil)
+                        }
+                        Divider()
+                    }
+                    ForEach(model.slots.filter { $0.index > 0 },id:\.self) { slot in
+                        Button("重新登录 · " + (model.nickname(slot) ?? model.accountTitle(slot))) { model.connect(slot.index) }
                             .disabled(model.busy.contains(slot))
                     }
                 } label: { Label("管理账号",systemImage:"person.2") }

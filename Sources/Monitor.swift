@@ -20,6 +20,26 @@ import SwiftUI
             changed?()
         }
     }
+    @Published var hiddenServices: Set<Provider> {
+        didSet {
+            if hiddenServices.contains(selected) { selected = .codex }
+            defaults.set(hiddenServices.map(\.tool), forKey:"hiddenServices")
+            for service in oldValue.subtracting(hiddenServices) where timer != nil { refresh(service) }
+            changed?()
+        }
+    }
+    var services: [Provider] { Provider.allCases.filter { !hiddenServices.contains($0) } }
+
+    func number(_ slot: Slot) -> Int {
+        (indices(slot.provider).firstIndex(of:slot.index) ?? slot.index) + 1
+    }
+
+    func accountTitle(_ slot: Slot) -> String {
+        guard slot.provider == .codex else { return slot.title }
+        let ordinal = number(slot)
+        return ordinal == 1 ? "主账号" : "账号 \(ordinal)"
+    }
+
     @Published var showingSettings = false { didSet { editingAccount = nil; changed?() } }
     @Published var editingAccount: Slot?
     @Published private var nicknames: [String:String]
@@ -41,9 +61,15 @@ import SwiftUI
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.nicknames = (defaults.dictionary(forKey:"accountNicknames") ?? defaults.dictionary(forKey:"codexNicknames")) as? [String:String] ?? [:]
+        let hidden = defaults.stringArray(forKey:"hiddenServices") ?? ["claude","agy"]
+        self.hiddenServices = Set(Provider.allCases.filter { $0 != .codex && hidden.contains($0.tool) })
         self.preferences = MenuPreferences.load(defaults)
         self.accounts = Dictionary(uniqueKeysWithValues:Provider.allCases.map { ($0,Clients.configured($0,defaults)) })
         notifications = defaults.bool(forKey:"aihotNotifications")
+        let primary = defaults.integer(forKey:"primaryCodexProfile")
+        if let profiles = accounts[.codex], profiles.contains(primary) {
+            accounts[.codex] = [primary] + profiles.filter { $0 != primary }
+        }
         for service in Provider.allCases {
             if let data = defaults.data(forKey:"aihot." + service.tool),
                let cache = try? JSONDecoder().decode(ResetCache.self,from:data) {
@@ -59,7 +85,7 @@ import SwiftUI
     private var fetching = Set<Provider>()
 
     var notices: [ResetNotice] {
-        Provider.allCases.flatMap { resets[$0]?.notices(for:$0,at:now) ?? [] }
+        services.flatMap { resets[$0]?.notices(for:$0,at:now) ?? [] }
     }
     var activeNotices: [ResetNotice] { notices.filter { $0.provider == selected } }
     var menuForecast: MenuForecast? {
@@ -89,7 +115,7 @@ import SwiftUI
             permissionNeeded = !allowed
             defaults.set(allowed,forKey:"aihotNotifications")
             if allowed {
-                for service in Provider.allCases { sendNotices(service) }
+                for service in services { sendNotices(service) }
             }
             changed?()
         }
@@ -102,7 +128,7 @@ import SwiftUI
     }
 
     private func sendNotices(_ service:Provider) {
-        guard !requestingPermission, var state = resets[service], state.next > now else { return }
+        guard services.contains(service), !requestingPermission, var state = resets[service], state.next > now else { return }
         let prior = state.delivered
         let messages = state.pending(for:service,at:now,enabled:notifications)
         if state.delivered != prior {
@@ -125,7 +151,7 @@ import SwiftUI
     }
 
     private func updateResets() {
-        for service in Provider.allCases {
+        for service in services {
             let cache = resets[service] ?? ResetCache()
             if cache.next > now {
                 sendNotices(service)
@@ -155,6 +181,29 @@ import SwiftUI
     private var refreshTasks: [Provider:Task<Void,Never>] = [:]
     var changed: (() -> Void)?
     private var timer: Timer?
+    @Published var currentCodexIdentity: String? { didSet { changed?() } }
+    private var identifying = false
+    private var nextIdentityCheck = Date.distantPast
+
+    func isCurrent(_ slot: Slot) -> Bool {
+        if slot.provider != .codex { return slot.index == 0 }
+        guard let currentCodexIdentity else { return false }
+        return readings[slot]?.identity == currentCodexIdentity
+    }
+
+    private func identifyCurrentAccount() {
+        guard !identifying, !indices(.codex).isEmpty else { return }
+        identifying = true
+        nextIdentityCheck = now.addingTimeInterval(60)
+        Task {
+            let identity = await Task.detached(priority:.utility) {
+                try? Clients.codex(at:nil,identityOnly:true).identity
+            }.value
+            identifying = false
+            currentCodexIdentity = identity
+        }
+    }
+
     private var nextScan = Date.distantPast
 
     func indices(_ service: Provider) -> [Int] { accounts[service] ?? [0] }
@@ -162,6 +211,7 @@ import SwiftUI
     var isBusy: Bool { slots.contains(where: busy.contains) }
     var addIndex: Int {
         let current = indices(selected)
+        if selected == .codex { return (current.max() ?? 0) + 1 }
         for (candidate,index) in current.enumerated() where candidate != index { return candidate }
         return current.count
     }
@@ -191,10 +241,11 @@ import SwiftUI
         let oldNotices = notices.map(\.id)
         now = Date()
         updateResets()
+        if now >= nextIdentityCheck { identifyCurrentAccount() }
         if preferences.showTimer || preferences.forecast || notices.map(\.id) != oldNotices { changed?() }
         if now >= nextScan {
             nextScan = now.addingTimeInterval(300)
-            for service in Provider.allCases { refresh(service) }
+            for service in services { refresh(service) }
         } else {
             for (slot,r) in readings where r.windows.contains(where: {
                 guard let end = $0.reset else { return false }
@@ -203,10 +254,11 @@ import SwiftUI
         }
     }
     func refresh(_ service: Provider) {
+        if service == .codex { identifyCurrentAccount() }
         for i in indices(service) { update(Slot(service,i)) }
     }
     private func update(_ slot: Slot) {
-        guard login != slot, busy.insert(slot).inserted else { return }
+        guard services.contains(slot.provider), login != slot, busy.insert(slot).inserted else { return }
         // Only one quota query per service runs at a time, even on a manual refresh.
         let previous = refreshTasks[slot.provider]
         refreshTasks[slot.provider] = Task {
@@ -230,6 +282,14 @@ import SwiftUI
         changed?()
     }
 
+    func makePrimary(_ slot: Slot) {
+        let profiles = indices(.codex)
+        guard slot.provider == .codex, profiles.contains(slot.index), !duplicate(slot) else { return }
+        accounts[.codex] = [slot.index] + profiles.filter { $0 != slot.index }.sorted()
+        defaults.set(slot.index,forKey:"primaryCodexProfile")
+        changed?()
+    }
+
     func connect(_ index: Int) {
         let slot = Slot(selected,index)
         guard login == nil, let home = Clients.home(slot.provider,index), !busy.contains(slot) else { return }
@@ -245,7 +305,7 @@ import SwiftUI
             let existing = indices(slot.provider)
             if let response {
                 if !existing.contains(index) {
-                    let connected = (existing + [index]).sorted()
+                    let connected = slot.provider == .codex ? existing + [index] : (existing + [index]).sorted()
                     accounts[slot.provider] = connected
                     defaults.set(connected.filter { $0 > 0 },forKey:slot.provider.accountsKey)
                 }

@@ -8,7 +8,33 @@ import SwiftUI
         checks += 1
     }
 
+    static func checkSymbols() {
+        for provider in Provider.allCases {
+            for tint: NSColor? in [nil,.black] {
+                let image = provider.symbol(monochrome:tint)
+                let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:40,pixelsHigh:40,
+                    bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,
+                    colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)
+                image.draw(in:NSRect(x:0,y:0,width:40,height:40))
+                NSGraphicsContext.restoreGraphicsState()
+                var bounds = NSRect.null
+                for y in 0..<40 {
+                    for x in 0..<40 where (bitmap.colorAt(x:x,y:y)?.alphaComponent ?? 0) >= 0.25 {
+                        bounds = bounds.union(NSRect(x:x,y:y,width:1,height:1))
+                    }
+                }
+                check((35...37).contains(bounds.width) && (32...37).contains(bounds.height),
+                      "\(provider) visible artwork size")
+                check(abs(bounds.midX-20) <= 0.5 && abs(bounds.midY-20) <= 0.5,
+                      "\(provider) centered artwork")
+            }
+        }
+    }
+
     static func main() throws {
+        checkSymbols()
         let now = try Date("2026-12-19T11:45:00Z", strategy:.iso8601)
         let end = now.addingTimeInterval(302400)
         let week: Object = ["usedPercent":77,"windowDurationMins":10080,"resetsAt":end.timeIntervalSince1970]
@@ -88,14 +114,52 @@ import SwiftUI
         let profilesDomain = "QuotaBar.Test." + UUID().uuidString
         let settings = UserDefaults(suiteName:profilesDomain)!
         defer { settings.removePersistentDomain(forName:profilesDomain) }
-        check(Provider.allCases.allSatisfy { Clients.configured($0,settings) == [0] }, "unfinished logins omitted")
+        check(Clients.configured(.codex,settings).isEmpty && Clients.configured(.claude,settings) == [0], "unfinished logins omitted")
         settings.setPersistentDomain(["connectedAccounts":[1,3,1,2,4,0,-1,Int.max],"connectedAccounts.claude":[1,2,4],
                                     "connectedAccounts.agy":[1,2,3,4,5]],forName:profilesDomain)
-        check(Clients.configured(.codex,settings) == [0,1,2,3,4], "all valid Codex accounts")
+        check(Clients.configured(.codex,settings) == [1,2,3,4], "all valid Codex accounts")
         check(Clients.configured(.claude,settings) == [0,1,2,4] && Clients.configured(.agy,settings).count == 6, "independent profiles")
         check(Set(Provider.allCases.compactMap { Clients.home($0,1) }).count == 3,"separate service directories")
         check(Provider.allCases.allSatisfy { Clients.home($0,0) == nil && Clients.home($0,1) != Clients.home($0,4) },"isolated extra accounts")
         let profiles = Monitor(defaults:settings)
+        check(profiles.services == [.codex] && profiles.slots.first?.index == 1 && profiles.addIndex == 5, "first managed login is primary")
+        profiles.accept(.init(.codex,1),both)
+        profiles.accept(.init(.codex,2),first)
+        let rings = MenuArtwork.layout(profiles.entries,profiles.preferences,at:now)
+        check(rings.width == 114 && rings.parts.count == 5, "one numbered ring per account")
+        if case let .account(n,values,_) = rings.parts[1].0 {
+            check(n == 1 && values == [68,23], "remaining session and weekly arcs")
+        } else { fatalError("missing numbered ring") }
+        profiles.currentCodexIdentity = first.identity
+        let emphasized = MenuArtwork.layout(profiles.entries,profiles.preferences,at:now)
+        let activeNumbers = emphasized.parts.compactMap { part,_ -> Int? in
+            if case let .account(n,_,true) = part { return n }
+            return nil
+        }
+        check(activeNumbers == [2],"current login tracked independently of primary")
+        for side in MenuPreferences.Side.allCases {
+            check(side.clockwise(upper:true) != side.clockwise(upper:false),"arcs deplete on the same side")
+        }
+        var colors = MenuPreferences.Rings()
+        let red = colors.color(remaining:0), green = colors.color(remaining:100)
+        check(red.redComponent > 0.95 && green.greenComponent > 0.75 && green.redComponent < 0.1,"gradient endpoints")
+        colors.palette = .bands
+        colors.side = .left
+        colors.medium = .purple
+        check(colors.color(remaining:24.99) == .systemRed && colors.color(remaining:25) == .systemPurple &&
+              colors.color(remaining:60) == .systemGreen,"custom bands and boundaries")
+        profiles.preferences.rings = colors
+        check(Monitor(defaults:settings).preferences.rings == colors,"color and direction persistence")
+        profiles.makePrimary(.init(.codex,4))
+        let reordered = Monitor(defaults:settings)
+        check(reordered.indices(.codex) == [4,1,2,3] && reordered.addIndex == 5, "primary order survives restart and protects existing profiles")
+        check(reordered.accountTitle(.init(.codex,4)) == "主账号" && reordered.accountTitle(.init(.codex,1)) == "账号 2", "renumber after promotion")
+        profiles.hiddenServices.remove(.claude)
+        check(Monitor(defaults:settings).services == [.codex,.claude], "service settings persist")
+        profiles.selected = .claude
+        profiles.hiddenServices.insert(.claude)
+        check(profiles.selected == .codex && profiles.menuRows.allSatisfy { $0.slot.provider == .codex }, "hide selected service")
+        profiles.hiddenServices = []
         profiles.selected = .claude
         check(profiles.addIndex == 3,"reuse unused directory")
         let address = "work@example.invalid"
@@ -125,6 +189,8 @@ import SwiftUI
         defer { isolated.removePersistentDomain(forName:menuDomain) }
         let main = Monitor.Slot(.codex), other = Monitor.Slot(.codex,1)
         let names = Monitor(defaults:isolated)
+        names.hiddenServices = []
+        names.preferences.style = .both
         names.accounts[.codex] = [0,1]
         names.accept(main,first)
         names.accept(other,both)
@@ -166,11 +232,13 @@ import SwiftUI
             check(restored.nickname(slot) == provider.tool,"persist names independently across providers")
         }
         let saved = Data(#"{"style":"number","showUsed":false,"showNames":false,"forecast":true,"showTimer":false,"selected":{"claude.0":[]}}"#.utf8)
+        isolated.removeObject(forKey:"numberedMenuPreferences")
         isolated.set(saved,forKey:"menuPreferences")
         let migrated = MenuPreferences.load(isolated)
-        check(migrated == MenuPreferences(style:.number,showLabel:false,forecast:true,selected:["claude.0":[]]),"keep preferences from before quota mode")
+        check(migrated == MenuPreferences(forecast:true,selected:["claude.0":[]]),"keep preferences from before quota mode")
         MenuPreferences().save(isolated)
         let bar = Monitor(defaults:isolated)
+        bar.preferences = .init(style:.both,mode:.used)
         bar.accounts[.codex] = [0,1,2]
         bar.accept(.init(.codex),first)
         bar.accept(.init(.codex,1),both)
@@ -186,6 +254,14 @@ import SwiftUI
         bar.togglePin(pinSession,for:.init(.claude))
         bar.togglePin(.init(ag.windows[1]),for:.init(.agy))
         check(bar.entries.map { $0.window?.used } == [77,32,0,0,50], "cross-provider selection")
+        var mixed = bar.preferences
+        mixed.style = .numbered
+        let services = MenuArtwork.layout(bar.entries,mixed,at:now)
+        let tags = services.parts.compactMap { part,_ -> Provider? in
+            if case let .provider(provider) = part { return provider }
+            return nil
+        }
+        check(tags == [.codex,.claude,.agy],"mixed numbered rings distinguish providers")
         bar.selected = .agy
         check(bar.entries.first?.period == "每周", "dashboard does not affect pins")
         bar.accept(.init(.claude),.failed(.timeout))
@@ -206,16 +282,16 @@ import SwiftUI
         check(entries[0].detail(at:now,mode:.used).contains("主账号") && entries.last!.detail(at:now,mode:.used).contains("Gemini"),"full menu tooltip")
         let num = MenuArtwork.image([entries[1]],.init(style:.number),at:now)
         let ring = MenuArtwork.image([entries[1]],.init(style:.ring),at:now)
-        let combined = MenuArtwork.image([entries[1]],.init(),at:now)
+        let combined = MenuArtwork.image([entries[1]],.init(style:.both),at:now)
         check(ring.size.width < num.size.width && num.size.width < combined.size.width, "three menu styles")
         check(MenuArtwork.image([],bar.preferences,at:now).size.width > 0,"empty selection retains control")
         check(MenuArtwork.image(entries+entries,bar.preferences,at:now).size.width <= 322,"overflow stays bounded")
-        check(MenuArtwork.image([entries[0]],.init(showLabel:false),at:now).size.width < combined.size.width, "optional used label")
+        check(MenuArtwork.image([entries[0]],.init(style:.both,showLabel:false),at:now).size.width < combined.size.width, "optional used label")
         let duo = Monitor(defaults:isolated)
         duo.accounts[.codex] = [0]
         duo.accept(.init(.codex),first)
         duo.accept(.init(.claude),c)
-        duo.preferences = MenuPreferences(showNames:true,showTimer:true)
+        duo.preferences = MenuPreferences(style:.both,showNames:true,showTimer:true)
         duo.togglePin(pinWeek,for:.init(.claude))
         let pair = MenuArtwork.image(duo.entries,duo.preferences,at:now)
         let lead = MenuArtwork.image([duo.entries[0]],duo.preferences,at:now)
@@ -228,32 +304,32 @@ import SwiftUI
             }
         }
         let forecast = MenuForecast(text:"Codex 重置预计 12:00 起",brief:"预告 12:00")
-        duo.preferences = .init()
-        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now)) == ["已用"],"single reading keeps minimal label")
+        duo.preferences = .init(style:.both,mode:.used)
+        check(labels(MenuArtwork.layout(duo.entries,duo.preferences,at:now)) == ["已用"],"single reading keeps minimal label")
         duo.preferences.mode = .remaining
         let left = MenuArtwork.layout(duo.entries,duo.preferences,at:now)
         check(labels(left) == ["剩余"] && left.parts.contains { if case .ring(23) = $0.0 { return true }; return false } &&
               left.parts.contains { if case .text("23%",true,_,_) = $0.0 { return true }; return false },"remaining label, ring and number agree")
         check(duo.menuDetails(duo.entries).first?.contains("剩余 23%") == true && Monitor(defaults:isolated).preferences.mode == .remaining,"menu tooltip and saved quota mode")
         duo.preferences.mode = .used
-        check(labels(MenuArtwork.layout(duo.entries,.init(showNames:true),at:now)).contains("Codex·周"),"optional single label")
+        check(labels(MenuArtwork.layout(duo.entries,.init(style:.both,showNames:true),at:now)).contains("Codex·周"),"optional single label")
         duo.togglePin(pinSession,for:.init(.claude))
         duo.togglePin(pinWeek,for:.init(.claude))
-        for style in MenuPreferences.Style.allCases {
+        for style in MenuPreferences.Style.allCases where style != .numbered {
             let layout = MenuArtwork.layout(duo.entries,.init(style:style),at:now,forecast:forecast)
             check(layout.width <= 322 && layout.visibleCount == 3,"keep three labeled readings with forecast in \(style)")
             check(labels(layout).suffix(3) == ["Codex 周","Claude 5h","周"],"distinguish sources and both Claude periods in \(style)")
         }
         duo.accept(.init(.claude),.failed(.timeout))
         check(duo.menuDetails(duo.entries).last?.contains("未读到额度") == true && duo.entries.last?.window == nil,"missing usage never implies remaining quota")
-        check(labels(MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)).contains("Claude 5h"),"missing readings retain their labels")
-        duo.preferences = .init()
+        check(labels(MenuArtwork.layout(duo.entries,duo.preferences,at:now,forecast:forecast)).contains("Claude 5h"),"missing readings retain their labels")
+        duo.preferences = .init(style:.both,mode:.used)
         duo.accounts[.codex] = [0,1,2]
         for i in 0...2 { duo.accept(.init(.codex,i),Reading(plan:"Pro",windows:[Window(minutes:Window.week,used:Double(73+i))!])) }
-        let accounts = MenuArtwork.layout(duo.entries,.init(),at:now,forecast:forecast)
+        let accounts = MenuArtwork.layout(duo.entries,duo.preferences,at:now,forecast:forecast)
         check(labels(accounts).suffix(3) == ["Codex 周 #1","#2","#3"] && accounts.width <= 322,"three Codex accounts retain distinct numbers")
         bar.preferences = .init()
-        check(MenuPreferences.load(isolated) == MenuPreferences() && bar.entries.count == 3, "restore defaults")
+        check(MenuPreferences.load(isolated) == MenuPreferences() && bar.entries.count == 4, "restore defaults")
         bar.accept(.init(.codex,1),first)
         check(bar.entries.count == 2,"duplicate excluded")
         try checkResets()

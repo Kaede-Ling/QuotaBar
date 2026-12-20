@@ -38,7 +38,7 @@ import UserNotifications
         if let provider = Provider.allCases.first(where:{ id.hasPrefix($0.tool + ".") }) {
             Task { @MainActor in
                 self.model.showingSettings = false
-                self.model.selected = provider
+                self.model.selected = self.model.services.contains(provider) ? provider : .codex
                 self.show()
             }
         }
