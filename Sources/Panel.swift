@@ -72,7 +72,7 @@ struct PanelView: View {
         model.slots.flatMap(model.visibleWindows).filter { $0.used != nil }.map { $0.value(mode) }.max(by: { $0.count < $1.count }) ?? "0%"
     }
     private var hintTarget: (Monitor.Slot,Int)? {
-        guard model.showTimeHint, !model.showUpgradeNotice else { return nil }
+        guard model.showTimeHint else { return nil }
         for slot in model.visibleSlots {
             if let i = model.visibleWindows(slot).firstIndex(where:{
                 $0.used != nil && $0.timeFraction(mode,at:model.now) != nil
@@ -84,10 +84,8 @@ struct PanelView: View {
     private var missing: Bool { model.missingTool.contains(model.selected) }
     private var hasAccounts: Bool { !model.slots.isEmpty }
     private static let hintHeight: CGFloat = 49
-    private static let upgradeHeight: CGFloat = 48
     var rowsHeight: CGFloat {
         let header = CGFloat(model.activeNotices.count) * Self.noticeHeight
-            + (model.showUpgradeNotice ? Self.upgradeHeight : 0)
         if missing || !hasAccounts { return header + 134 }
         return header + (hintTarget == nil ? 0 : Self.hintHeight) + model.visibleSlots.map { slot in
             let windows = model.visibleWindows(slot)
@@ -99,7 +97,10 @@ struct PanelView: View {
         if w.used == nil { return w.reset == nil ? 48 : 65 }
         return w.reset == nil ? 66 : 95
     }
-    var height: CGFloat { model.showingSettings ? MenuSettings.height(for:model) : min(rowsHeight, 510) + 104 }
+    var height: CGFloat {
+        if model.guide != nil { return Onboarding.height }
+        return model.showingSettings ? MenuSettings.height(for:model) : min(rowsHeight, 510) + 104
+    }
     private var tabs:some View {
         HStack {
             Text(model.selected.rawValue)
@@ -223,7 +224,7 @@ struct PanelView: View {
 
     private func accountName(_ slot:Monitor.Slot) -> some View {
         let title = model.nickname(slot) ?? slot.title
-        let editable = model.readings[slot]?.identity != nil
+        let editable = model.displayReading(slot)?.identity != nil
         return Button {
             draftName = model.nickname(slot) ?? ""
             model.editingAccount = slot
@@ -241,7 +242,7 @@ struct PanelView: View {
                 else if hoveredAccount == slot { hoveredAccount = nil }
             }
             .accessibilityLabel(Text(verbatim:editable ? "编辑称呼，" + title : title))
-            .help(Text(verbatim:model.readings[slot]?.email ?? title))
+            .help(Text(verbatim:model.displayReading(slot)?.email ?? title))
     }
 
     private func nameEditor(_ slot:Monitor.Slot) -> some View {
@@ -268,7 +269,7 @@ struct PanelView: View {
             nameEditor(slot)
         } else {
             accountName(slot)
-            if let plan = model.readings[slot]?.plan {
+            if let plan = model.displayReading(slot)?.plan {
                 Text(plan).lineLimit(1).foregroundStyle(muted).help(plan)
             }
             Spacer(minLength:0)
@@ -284,7 +285,7 @@ struct PanelView: View {
                     nameEditor(slot)
                 } else if codex {
                     if first { accountName(slot) }
-                    let extra = [first ? model.readings[slot]?.plan : nil, w.group.isEmpty ? nil : w.group, w.period]
+                    let extra = [first ? model.displayReading(slot)?.plan : nil, w.group.isEmpty ? nil : w.group, w.period]
                         .compactMap { $0 }.joined(separator:" · ")
                     Text(extra).font(.system(size:13)).foregroundStyle(ink.opacity(dark ? 0.82 : 0.72))
                         .help(extra).layoutPriority(1)
@@ -356,38 +357,24 @@ struct PanelView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing:11) {
-            if missing {
-                Text("未找到 " + model.selected.rawValue + " 命令行工具").font(.system(size:14,weight:.semibold))
-                Text("请先安装官方命令行工具，再重试。").foregroundStyle(muted)
-            } else {
-                Image(systemName:"person.2").font(.system(size:22)).foregroundStyle(muted)
+        VStack(spacing:13) {
+            ClientHelp(model:model)
+            if !model.isBusy {
+                HStack(spacing:10) {
+                    Button(missing ? "重新检测" : "刷新额度") { model.refresh(model.selected) }
+                        .buttonStyle(.borderedProminent)
+                    if !missing {
+                        Button("在浏览器登录") { model.connect(model.addIndex) }
+                            .help("在浏览器中单独登录").disabled(model.login != nil)
+                    }
+                }
             }
-            Button {
-                if missing && hasAccounts { model.refresh(model.selected) }
-                else { model.connect(model.addIndex) }
-            } label: {
-                if missing { Text(hasAccounts ? "重新检测" : "重试") }
-                else { Label("添加账号",systemImage:"person.badge.plus") }
-            }.buttonStyle(.borderedProminent).disabled(model.login != nil || model.isBusy)
         }.frame(maxWidth:.infinity).frame(height:134)
     }
 
     @ViewBuilder private var rows: some View {
         let widthLabel = widest
         let target = hintTarget
-        if model.showUpgradeNotice {
-            HStack(spacing:6) {
-                Text("原来自动显示的账号需手动添加一次。")
-                    .font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
-                Spacer(minLength:0)
-                Button { model.dismissUpgradeNotice() } label: {
-                    Image(systemName:"xmark").frame(width:22,height:24)
-                }.buttonStyle(.plain).accessibilityLabel("关闭更新提示")
-            }.padding(.horizontal,10).frame(height:38)
-                .background(blue.opacity(0.08),in:.rect(cornerRadius:11))
-                .frame(height:Self.upgradeHeight,alignment:.bottom)
-        }
         ForEach(model.activeNotices) { resetCard($0) }
         if missing || !hasAccounts {
             emptyState
@@ -396,7 +383,7 @@ struct PanelView: View {
                 VStack(spacing:0) {
                     let windows = model.visibleWindows(slot)
                     if windows.isEmpty {
-                        let issue = model.readings[slot]?.issue
+                        let issue = model.displayReading(slot)?.issue
                         HStack(spacing:7) {
                             if model.editingAccount == slot { nameEditor(slot) }
                             else {
@@ -404,7 +391,7 @@ struct PanelView: View {
                                 Spacer(minLength:0)
                                 if let issue { Text(issue.message(for:slot.provider)).foregroundStyle(muted) }
                                 else { Text("正在查询额度…") }
-                                if issue == .signedOut || issue == .wrongAccount {
+                                if !slot.isClient && (issue == .signedOut || issue == .wrongAccount) {
                                     Button("重新登录") { model.connect(slot.index) }
                                         .buttonStyle(.plain).foregroundStyle(blue)
                                         .disabled(model.login != nil || model.busy.contains(slot))
@@ -430,7 +417,7 @@ struct PanelView: View {
             if hasAccounts && !missing {
                 Menu {
                     Button("添加账号") { model.connect(model.addIndex) }
-                    ForEach(model.visibleSlots.filter { model.readings[$0]?.issue != nil },id:\.self) { slot in
+                    ForEach(model.visibleSlots.filter { !$0.isClient && model.readings[$0]?.issue != nil },id:\.self) { slot in
                         Button("重新登录 · " + (model.nickname(slot) ?? slot.title)) { model.connect(slot.index) }
                             .disabled(model.busy.contains(slot))
                     }
@@ -477,7 +464,10 @@ struct PanelView: View {
 
     var body: some View {
         ZStack(alignment:.top) {
-            if model.showingSettings {
+            if let step = model.guide {
+                Onboarding(model:model,ink:ink,blue:blue,step:step)
+                    .transition(reduceMotion ? .identity : .opacity.animation(.easeOut(duration:0.075)))
+            } else if model.showingSettings {
                 MenuSettings(model:model,ink:ink,muted:muted,line:line,blue:blue)
                     .frame(height:MenuSettings.height(for:model))
                     .transition(pageTransition(from:32))
@@ -487,6 +477,7 @@ struct PanelView: View {
             }
         }.font(.system(size:13,weight:.medium)).foregroundStyle(ink)
             .animation(motion,value:model.showingSettings)
+            .animation(motion,value:model.guide != nil)
             .padding(.horizontal,Self.inset).frame(width:Self.width,height:fillsWindow ? nil : height,alignment:.top)
             .frame(minHeight:0,maxHeight:fillsWindow ? .infinity : nil,alignment:.top)
             .background {

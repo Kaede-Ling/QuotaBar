@@ -12,6 +12,7 @@ import ScreenCaptureKit
                 let domain = "QuotaBar.Optics." + UUID().uuidString
                 let prefs = UserDefaults(suiteName:domain)!
                 let model = Monitor(defaults:prefs)
+                model.finishGuide()
                 model.dismissTimeHint()
                 for service in Provider.allCases { model.accounts[service] = [1] }
                 model.accept(.init(.codex),Reading(plan:"Pro Lite",windows:[

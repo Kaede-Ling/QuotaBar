@@ -145,7 +145,7 @@ final class Popup: NSPanel {
         let size = glassSize
         let target = NSRect(x:origin.x-Self.side,y:origin.y-Self.bottom,
                             width:size.width+Self.side*2,height:size.height+Self.top+Self.bottom)
-        let next = model.showingSettings ? nil : model.selected
+        let next = model.guide != nil || model.showingSettings ? nil : model.selected
         let switching = page != next
         page = next
         if switching && !isClosing { stopMotion() }
@@ -245,6 +245,7 @@ final class Popup: NSPanel {
     }
     override func cancelOperation(_ sender: Any?) {
         if model.editingAccount != nil { model.editingAccount = nil }
+        else if model.guide == .display { model.previousStep() }
         else if model.showingSettings { model.showingSettings = false }
         else { dismiss() }
     }

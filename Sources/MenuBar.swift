@@ -72,7 +72,7 @@ struct MenuEntry {
     var current = false
 
     var shortAccount: String {
-        guard let nickname else { return "#\(slot.index)" }
+        guard let nickname else { return slot.isClient ? "当前" : "#\(slot.index)" }
         return nickname.count > 5 ? String(nickname.prefix(4)) + "…" : nickname
     }
 
@@ -105,8 +105,8 @@ extension Monitor.Slot {
     var preferenceKey: String { "\(provider.tool).\(index)" }
 
     func menuLabel(_ nickname:String?,numbered:Bool) -> MenuAccountLabel {
-        let name = nickname.map { provider.rawValue + " · " + $0 } ?? provider.rawValue
-        return MenuAccountLabel(name:name,number:numbered ? "#\(index)" : nil)
+        let name = (nickname ?? (isClient && numbered ? title : nil)).map { provider.rawValue + " · " + $0 } ?? provider.rawValue
+        return MenuAccountLabel(name:name,number:numbered && !isClient ? "#\(index)" : nil)
     }
 }
 
@@ -127,7 +127,7 @@ struct MenuRow: Identifiable {
 
 extension Monitor {
     private var menuSlots: [Slot] {
-        Provider.allCases.flatMap { service in indices(service).map { Slot(service,$0) } }.filter { !duplicate($0) }
+        Provider.allCases.flatMap { slots(for:$0) }.filter { !duplicate($0) }
     }
 
     // Count accounts before splitting them into model groups or quota periods.
@@ -136,8 +136,8 @@ extension Monitor {
     }
 
     func pins(for slot: Slot) -> Set<MenuPreferences.Pin> {
-        if let custom = preferences.selected[slot.preferenceKey] { return custom }
-        if let reading = readings[slot], let first = reading.windows.first(where: { $0.used != nil }) {
+        if let custom = preferences.selected[selectionKey(slot)] { return custom }
+        if let reading = displayReading(slot), let first = reading.windows.first(where: { $0.used != nil }) {
             let pair = reading.windows.filter {
                 $0.group == first.group && $0.used != nil && ($0.minutes == 300 || $0.minutes == Window.week)
             }
@@ -149,7 +149,7 @@ extension Monitor {
     func togglePin(_ pin: MenuPreferences.Pin, for slot: Slot) {
         var set = pins(for:slot)
         if !set.insert(pin).inserted { set.remove(pin) }
-        preferences.selected[slot.preferenceKey] = set
+        preferences.selected[selectionKey(slot)] = set
     }
 
     func choices(for slot: Slot) -> [MenuPreferences.Pin] {
@@ -180,7 +180,7 @@ extension Monitor {
         menuSlots.flatMap { slot -> [MenuEntry] in
             let selected = pins(for:slot)
             let alias = nickname(slot)
-            if preferences.selected[slot.preferenceKey] == nil && selected.isEmpty && readings[slot]?.issue != nil {
+            if preferences.selected[selectionKey(slot)] == nil && selected.isEmpty && displayReading(slot)?.issue != nil {
                 return [MenuEntry(slot:slot,group:"",nickname:alias,period:"",window:nil,current:isCurrent(slot))]
             }
             return choices(for:slot).filter(selected.contains).map { pin in
@@ -245,6 +245,11 @@ extension Monitor {
         }
 
         private func drawAccount(_ number:Int,x:CGFloat) {
+            if number == 0 {
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn:NSRect(x:x+7.5,y:7.5,width:5,height:5)).fill()
+                return
+            }
             guard number < 100 else { return }
             let size:CGFloat = number < 10 ? 11.5 : 9
             let font = NSFont.monospacedDigitSystemFont(ofSize:size,weight:.semibold)
@@ -378,7 +383,7 @@ extension Monitor {
                 let group = entry.group.replacingOccurrences(of:" / ",with:"/")
                 label(String(group.prefix(compact ? 6 : 14)) + (group.count > (compact ? 6 : 14) ? "…" : ""),gap:4)
             }
-            if !showRing || slot.index >= 100 { label("#\(slot.index)",gap:5,accent:entry.current) }
+            if !showRing || slot.index >= 100 { label(slot.isClient ? "当前" : "#\(slot.index)",gap:5,accent:entry.current) }
             if prefs.showNames && entry.nickname != nil && !compact { label(entry.shortAccount,gap:5) }
             if set.count == 1 && (!sameGroup || previous?.count != 1 || previous?.first?.unit != entry.unit) {
                 label(entry.unit,gap:4)

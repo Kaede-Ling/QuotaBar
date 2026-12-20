@@ -38,14 +38,14 @@ struct Wallpaper: View {
         // Never access installed profiles or include personal data in published previews.
         var domains = [String]()
         let now = Calendar.current.date(from:DateComponents(year:2026,month:12,day:20,hour:3,minute:10))!
-        func preview(_ service:Provider = .codex, guide:Bool = false, upgrade:Bool = false) -> Monitor {
+        func preview(_ service:Provider = .codex, guide:Bool = false, onboard:Bool = false) -> Monitor {
             let domain = "QuotaBar.Preview." + UUID().uuidString
             domains.append(domain)
             let prefs = UserDefaults(suiteName:domain)!
-            prefs.set(upgrade,forKey:"showUpgradeNotice")
+            prefs.set(!onboard,forKey:"guideCompleted")
             prefs.set(!guide,forKey:"timeHintSeen")
             let m = Monitor(defaults:prefs)
-            m.preferences.mode = .remaining
+            if !onboard { m.preferences.mode = .remaining }
             m.selected = service
             return m
         }
@@ -70,7 +70,8 @@ struct Wallpaper: View {
             add(m,.codex,"个人","Plus",[quota(300,18,93),quota(Window.week,83,6947)])
             add(m,.codex,"工作","Plus",[quota(300,100,298),quota(Window.week,96,9768)])
         }
-        regular.setCurrentIdentity(regular.readings[.init(.codex,2)]?.identity,for:.codex)
+        regular.accept(.current(.codex),regular.readings[.init(.codex,2)]!)
+        regular.now = now
         let claude = preview(.claude), agy = preview(.agy)
         for m in [claude,settings] {
             add(m,.claude,"工作","Max",[quota(300,60,148),quota(Window.week,94,8789)])
@@ -81,10 +82,21 @@ struct Wallpaper: View {
                 quota(300,46,133,group:"Claude / GPT"),quota(Window.week,68,5657,group:"Claude / GPT")])
         }
         settings.showingSettings = true
-        let fresh = preview(), upgrade = preview(upgrade:true), paused = preview(.claude)
+        let welcome = preview(onboard:true), display = preview(onboard:true)
+        let dashboard = preview(guide:true,onboard:true)
+        for m in [welcome,display,dashboard] {
+            m.accept(.current(.codex),Reading(plan:"Plus",windows:[quota(Window.week,82,9884)]).identifying(.codex,email:"demo@example.invalid"))
+            m.accept(.current(.claude),Reading(plan:"Max",windows:[quota(300,60,148),quota(Window.week,79,8789)]).identifying(.claude,email:"demo@example.invalid"))
+            m.accept(.current(.agy),.failed(.signedOut))
+            m.now = now
+            if m !== welcome { m.chooseService(.claude) }
+        }
+        dashboard.finishGuide()
+        let fresh = preview(.claude), paused = preview(.claude)
+        fresh.accept(.current(.claude),.failed(.signedOut))
         add(paused,.claude,"工作","Max",[quota(300,60,154)])
         paused.accept(.init(.claude),.failed(.signedOut))
-        let migrated = preview(upgrade:true)
+        let migrated = preview()
         for (i,name) in ["个人","工作"].enumerated() {
             add(migrated,.codex,name,"Pro Lite",[quota(Window.week,[82,100][i],[9884,9909][i])])
         }
@@ -102,7 +114,10 @@ struct Wallpaper: View {
                 try await capture([guide,regular],themes:[.light],name:"Guide",to:dest)
                 try await capture([regular,weekly],themes:[.light],name:"Accounts",to:dest)
                 try await capture([regular],themes:[.light],name:"Menu",to:dest)
-                try await capture([fresh,upgrade],themes:[.light],name:"Add",to:dest)
+                try await capture([welcome,display,dashboard],themes:[.light],name:"Onboarding",to:dest)
+                try await capture([welcome,display,dashboard],themes:[.dark],name:"Onboarding-Dark",to:dest)
+                welcome.chooseService(.agy)
+                try await capture([welcome,fresh],themes:[.light],name:"Add",to:dest)
                 try await capture([migrated],themes:[.light],name:"Upgrade",to:dest)
                 try await capture([beginning,ending],themes:[.light],name:"Edges",to:dest)
                 try await capture([paused,missing],themes:[.light],name:"Login",to:dest)
@@ -129,7 +144,7 @@ struct Wallpaper: View {
 
     static func column(_ m:Monitor,theme:ColorScheme) -> some View {
         let layout = MenuArtwork.layout(m.entries,m.preferences,at:m.now,forecast:m.menuForecast)
-        let raised = m.showingSettings ? nil : m.selected
+        let raised = m.guide != nil || m.showingSettings ? nil : m.selected
         let image = layout.image(whiteIcons:true,lifted:raised)
         let room = (PanelView.width-layout.width)/2
         var offset:CGFloat = 0

@@ -98,12 +98,20 @@ import SwiftUI
         let empty = Monitor(defaults:settings)
         for service in Provider.allCases {
             empty.selected = service
-            empty.refresh(service)
             check(empty.slots.isEmpty && empty.addIndex == 1 && empty.busy.isEmpty && empty.entries.isEmpty,"no implicit profile for \(service)")
-            check(Clients.load(service,index:0,profile:nil).issue == .signedOut && Clients.home(service,Int.max) == nil,"default profile cannot be queried")
+            check(Clients.load(service,index:0,profile:nil).issue == .signedOut && Clients.home(service,Int.max) == nil,"managed credentials cannot resolve to the default profile")
             check(Clients.home(service,1)?.lastPathComponent == "2","preserve existing directory")
         }
-        check(!empty.showUpgradeNotice && empty.showTimeHint,"fresh install skips migration")
+        check(empty.guide == .services && empty.showTimeHint,"first launch opens the service list")
+        empty.chooseService(.claude)
+        check(empty.guide == .display && empty.selected == .claude,"preview the chosen service")
+        empty.previousStep()
+        empty.preferences.mode = .remaining
+        check(empty.guide == .services && Monitor(defaults:settings).guide == .services,"incomplete guide survives relaunch")
+        empty.chooseService(.agy)
+        empty.finishGuide()
+        let afterGuide = Monitor(defaults:settings)
+        check(afterGuide.guide == nil && afterGuide.preferences.mode == .remaining,"remember completion and quota mode")
         empty.login = .init(.agy)
         empty.finishLogin(.init(.agy),.failure(.missing),attempt:UUID())
         check(empty.missingTool == [.agy] && empty.slots.isEmpty,"no phantom account after missing tool")
@@ -120,9 +128,7 @@ import SwiftUI
         check(Set(Provider.allCases.compactMap { Clients.home($0,1) }).count == 3,"separate service directories")
         check(Provider.allCases.allSatisfy { Clients.home($0,0) == nil && Clients.home($0,1) != Clients.home($0,4) },"isolated extra accounts")
         let profiles = Monitor(defaults:settings)
-        check(profiles.showUpgradeNotice,"migration notice for older profiles")
-        profiles.dismissUpgradeNotice()
-        check(!Monitor(defaults:settings).showUpgradeNotice,"migration notice dismissed once")
+        check(profiles.guide == nil,"upgrading with managed profiles skips setup")
         profiles.preferences.selected["codex.1"] = [.init(first.summary!)]
         profiles.accept(.init(.codex),.failed(.signedOut))
         profiles.login = .init(.codex)
@@ -152,13 +158,14 @@ import SwiftUI
             profiles.accept(duplicate,profiles.readings[Monitor.Slot(service)]!)
             check(profiles.duplicate(duplicate) && profiles.visibleWindows(duplicate).isEmpty && profiles.visibleSlots.count == 10,"duplicate in \(service)")
             profiles.accept(duplicate,.failed(.signedOut))
-            check(!profiles.duplicate(duplicate),"signed out clears duplicate in \(service)")
+            check(profiles.duplicate(duplicate),"expired copy of a verified account stays hidden in \(service)")
         }
         let menuDomain = "QuotaBar.MenuCheck." + UUID().uuidString
         let isolated = UserDefaults(suiteName:menuDomain)!
         defer { isolated.removePersistentDomain(forName:menuDomain) }
         let main = Monitor.Slot(.codex), other = Monitor.Slot(.codex,2)
         let names = Monitor(defaults:isolated)
+        names.finishGuide()
         names.login = main
         names.selected = .agy
         names.finishLogin(main,.success(first),attempt:UUID())
@@ -343,6 +350,7 @@ import SwiftUI
         let newSlot = Monitor.Slot(.codex,duo.addIndex)
         duo.login = newSlot
         check(!duo.finishLogin(newSlot,.success(first),attempt:UUID()),"reject new duplicates after legacy renewal")
+        checkClient(first,both)
         checkWorkspaceIdentity()
         checkCurrentAccount(bar,now:now)
         try await checkLogin()
@@ -371,13 +379,18 @@ import SwiftUI
               "missing workspace ID preserves old client compatibility")
         let slot = Monitor.Slot(.codex)
         let model = Monitor(defaults:prefs)
+        let current = Monitor.Slot.current(.codex)
+        model.accept(current,legacy)
+        model.preferences.selected[model.selectionKey(current)] = []
+        model.accept(current,initial)
+        check(model.preferences.selected[model.selectionKey(current)] == [],"stable Codex identity adopts previously hidden CLI periods")
         model.accounts[.codex] = [1,2]
         model.accept(slot,legacy)
         model.rename(slot,to:"工作")
         model.accept(slot,initial)
         model.accept(slot,renamed)
         model.accept(.init(.codex,2),other)
-        model.setCurrentIdentity(renamed.identity,for:.codex)
+        model.accept(.current(.codex),renamed)
         check(model.nickname(slot) == "工作" && model.isCurrent(slot) && !model.isCurrent(.init(.codex,2)) &&
               model.nickname(.init(.codex,2)) == nil && model.visibleSlots.count == 2,"migrate alias and match only the stable ID")
         model.login = slot
@@ -386,18 +399,93 @@ import SwiftUI
         check(model.finishLogin(slot,.success(renamed),attempt:UUID()),"renew after a workspace rename")
     }
 
+    static func checkClient(_ first:Reading,_ other:Reading) {
+        let name = "QuotaBar.Follow." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:name)!
+        defer { prefs.removePersistentDomain(forName:name) }
+        prefs.set(false,forKey:"showUpgradeNotice")
+        let model = Monitor(defaults:prefs)
+        check(model.guide == nil,"an empty 1.2 installation has already launched")
+        let slot = Monitor.Slot.current(.codex)
+        model.accept(slot,first)
+        check(model.visibleSlots == [slot] && model.entries.count == 1 && model.entries[0].current,"show CLI quota without a managed login")
+        model.rename(slot,to:"家")
+        model.togglePin(.init(first.summary!),for:slot)
+        model.editingAccount = slot
+        model.accept(slot,other)
+        check(model.editingAccount == nil && model.nickname(slot) == nil && model.entries.count == 2,"new identity cannot inherit the old name or pins")
+        check(model.menuRows.allSatisfy { !$0.title.contains("#0") } && slot.title == "当前账号","CLI is never account zero")
+        model.accept(slot,first)
+        check(model.entries.isEmpty && model.nickname(slot) == "家","restore original pins and alias after switching back")
+        model.connect(0)
+        check(model.login == nil && prefs.object(forKey:"managedIdentities") == nil && Clients.configured(.codex,prefs).isEmpty,"no CLI login or profile saved")
+        check(Monitor(defaults:prefs).slots.isEmpty,"never restore stale CLI data on launch")
+        model.accept(slot,.failed(.signedOut))
+        check(model.visibleSlots.isEmpty && model.menuRows.isEmpty && model.nickname(slot) == nil,"no stale reading on logout")
+        let managed = Monitor.Slot(.codex)
+        model.accept(slot,other)
+        model.togglePin(.init(other.windows[0]),for:slot)
+        model.login = managed
+        check(model.finishLogin(managed,.success(other),attempt:UUID()),"save active CLI identity independently")
+        check(model.entries.count == 1 && model.pins(for:managed) == model.pins(for:slot),"new managed login keeps existing CLI selections")
+        model.togglePin(.init(other.windows[0]),for:managed)
+        model.accept(slot,other)
+        check(model.visibleSlots == [managed] && model.entries.count == 2 && model.isCurrent(managed),"matching CLI and managed login share one row")
+        model.togglePin(.init(other.windows[0]),for:managed)
+        model.accept(managed,.failed(.signedOut))
+        check(model.visibleSlots == [managed] && model.visibleWindows(managed).count == 2 && model.entries.count == 1 && model.entries[0].window != nil,"active CLI supplies an expired managed account without losing its pins")
+        model.editingAccount = managed
+        model.accept(slot,first)
+        check(model.editingAccount == nil,"end editing when an expired managed account loses its CLI identity")
+        check(model.visibleSlots == [slot,managed] && model.visibleWindows(managed).isEmpty && !model.isCurrent(managed),"expired account cannot keep using a different CLI session")
+        model.accept(slot,.failed(.unavailable))
+        check(model.visibleSlots == [managed] && model.entries.allSatisfy { $0.window == nil },"CLI failure leaves isolated profiles in place")
+        model.accept(slot,Reading(plan:"Plus",windows:first.windows))
+        check(model.readings[slot]?.issue == .unidentified && model.visibleWindows(slot).isEmpty,"unidentified CLI usage stays hidden")
+        model.preferences.selected = [slot.preferenceKey:[]]
+        model.accept(slot,first)
+        check(model.pins(for:slot).isEmpty && model.preferences.selected[slot.preferenceKey] == nil,"migrate a 1.1 hidden selection to the first identified CLI account")
+        model.accept(slot,other)
+        check(model.pins(for:slot).count == 2,"a new client identity does not inherit the hidden selection")
+        model.preferences.selected = [slot.preferenceKey:[]]
+        model.accept(slot,other)
+        check(model.visibleSlots == [managed] && model.entries.isEmpty,"existing independent account honors a hidden CLI selection after upgrade")
+        model.preferences.selected[managed.preferenceKey] = [.init(other.windows[0])]
+        check(model.entries.count == 1,"an explicit independent choice takes priority over the old CLI selection")
+        model.preferences.selected = [:]
+        let second = Monitor.Slot(.codex,2)
+        model.accounts[.codex] = [1,2]
+        model.accept(second,other)
+        check(model.visibleSlots == [managed] && model.isCurrent(managed) && model.entries.count == 2,"retain the original slot with duplicate logins and an active CLI")
+        model.accept(second,.failed(.signedOut))
+        check(model.visibleSlots == [managed] && model.visibleWindows(managed).count == 2,"expired copies share only one CLI reading")
+        model.accept(second,other)
+        model.accept(slot,.failed(.signedOut))
+        check(model.visibleSlots == [managed] && model.visibleWindows(managed).count == 2,"after CLI logout borrow a working copy without renumbering")
+        model.accept(managed,other)
+        model.preferences.selected[managed.preferenceKey] = []
+        var failed = Reading.failed(.unavailable)
+        failed.identity = other.identity
+        model.accept(managed,failed)
+        check(model.visibleSlots == [managed] && model.entries.isEmpty && model.visibleWindows(managed).count == 2,
+              "a failed primary reading does not substitute the duplicate profile's pins")
+        model.accept(managed,.failed(.signedOut))
+        check(model.visibleSlots == [managed] && model.entries.isEmpty && model.visibleWindows(managed).count == 2,
+              "a signed-out primary keeps hidden pins while borrowing verified quota")
+    }
+
     static func checkCurrentAccount(_ model:Monitor,now:Date) {
         let original = model.accounts
         for service in Provider.allCases {
             let slot = Monitor.Slot(service)
-            model.setCurrentIdentity(model.readings[slot]?.identity,for:service)
+            model.accept(.current(service),model.readings[slot]!)
             check(model.entries.contains { $0.slot == slot && $0.current },"match current \(service) account")
-            model.setCurrentIdentity("other",for:service)
+            model.accept(.current(service),.failed(.signedOut))
             check(!model.entries.contains(where:\.current),"unmanaged identity never highlights another account")
         }
         let slot = Monitor.Slot(.codex,2)
         let entries = model.entries.filter { $0.slot == slot }
-        model.setCurrentIdentity(model.readings[slot]?.identity,for:.codex)
+        model.accept(.current(.codex),model.readings[slot]!)
         let current = model.entries.filter { $0.slot == slot }
         check(current.count == 2 && current.allSatisfy(\.current),"both periods follow the active account")
         check(model.menuDetails(current).allSatisfy { $0.contains("命令行当前账号") },"accessible active marker")
@@ -429,7 +517,7 @@ import SwiftUI
             if white { check(reds.min()! < 145 && reds.max()! > 207,"white neighbors require a silver-blue gradient") }
             else { check(reds.allSatisfy { abs($0-25)<4 },"black neighbors require dark cobalt") }
         }
-        model.setCurrentIdentity(nil,for:.codex)
+        model.accept(.current(.codex),.failed(.signedOut))
         check(model.accounts == original && !model.entries.contains(where:\.current),"sign out clears the color, not the accounts")
         let start = PopupPose.frame(0,closing:false), open = PopupPose.frame(1,closing:false)
         let middle = PopupPose.frame(0.5,closing:false), end = PopupPose.frame(1,closing:true)

@@ -7,7 +7,7 @@ private final class Child {
     private let output = Pipe()
     private var pending = Data()
 
-    init(_ provider: Provider, args: [String], home: URL?, seconds: Int = 30, terminal: FileHandle? = nil) throws {
+    init(_ provider: Provider, args: [String], home: URL?, seconds: Int = 30, terminal: FileHandle? = nil, expectedEmail:String? = nil, directory:URL? = nil) throws {
         let fm = FileManager.default
         let user = fm.homeDirectoryForCurrentUser.path
         let paths = [user + "/.local/bin","/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]
@@ -20,9 +20,13 @@ private final class Child {
         env["PATH"] = paths.joined(separator: ":")
         env["LANG"] = "en_US.UTF-8"
         env["TERM"] = terminal == nil ? "dumb" : "xterm-256color"
-        if let home { env[provider.profileVariable] = home.path }
+        // Follow the caller's CLI configuration only for its current account.
+        // Managed logins always override it with their own directory.
+        let key = provider.profileVariable
+        env[key] = home?.path ?? inherited[key]
+        if let expectedEmail { env["QUOTABAR_EXPECTED_EMAIL"] = expectedEmail }
         task.environment = env
-        task.currentDirectoryURL = fm.temporaryDirectory
+        task.currentDirectoryURL = directory ?? fm.temporaryDirectory
         task.standardError = terminal ?? .nullDevice
         if let terminal {
             task.standardInput = terminal
@@ -53,7 +57,7 @@ private final class Child {
         return result
     }
 
-    static func call(_ provider: Provider, _ args: [String], at home:URL) throws -> Data {
+    static func call(_ provider: Provider, _ args: [String], at home:URL?) throws -> Data {
         let result = try Child(provider,args:args,home:home).finish()
         guard !result.isEmpty else { throw ReadIssue.unavailable }
         return result
@@ -129,8 +133,7 @@ enum Clients {
         return try provider == .claude ? claude(at:home) : antigravity(at:home)
     }
 
-    // A default client is asked only who is signed in. It never enters the
-    // managed login or quota paths, even when no local identity is available.
+    // The minute check skips quota requests when the login has not changed.
     static func currentIdentity(_ provider:Provider) throws -> String? {
         switch provider {
         case .codex:
@@ -146,7 +149,7 @@ enum Clients {
     }
 
     private static func initialize(_ client:Child) throws {
-        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.2.0"]])
+        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.0"]])
         try client.send(["method":"initialized","params":[:]])
     }
 
@@ -164,6 +167,10 @@ enum Clients {
         let auth = try Parse.object(text)
         guard auth["loggedIn"] as? Bool == true else { throw ReadIssue.signedOut }
         guard auth["authMethod"] as? String == "claude.ai" else { throw ReadIssue.unsupported }
+        // A stored login can still be listed after its absolute end date.
+        if let raw = auth["loginExpiresAt"] as? String,
+           let end = (try? Date(raw,strategy:.iso8601.time(includingFractionalSeconds:true))) ?? (try? Date(raw,strategy:.iso8601)),
+           end <= Date() { throw ReadIssue.signedOut }
         return auth
     }
 
@@ -174,7 +181,8 @@ enum Clients {
         return Parse.antigravityEmail(String(decoding:text,as:UTF8.self))
     }
 
-    static func codex(at location: URL, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
+    static func codex(at location: URL?, login: (@Sendable (URL) -> Void)? = nil) throws -> Reading {
+        if login != nil && location == nil { throw ReadIssue.unavailable }
         let client = try Child(.codex, args:["app-server","--listen","stdio://"], home:location, seconds: login == nil ? 30 : 300)
         defer { client.stop() }
         try initialize(client)
@@ -199,45 +207,61 @@ enum Clients {
         }
     }
 
-    static func claude(at home:URL) throws -> Reading {
+    static func claude(at home:URL?) throws -> Reading {
         let auth = try claudeAccount(at:home)
+        let reading:Reading
         do {
             let bytes = try Child.call(.claude, ["--safe-mode","--strict-mcp-config","--settings",
                 #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#, "--no-session-persistence","/usage"],at:home)
-            return Parse.claude(auth:auth,usage:String(decoding:bytes,as:UTF8.self),now:Date())
+            reading = Parse.claude(auth:auth,usage:String(decoding:bytes,as:UTF8.self),now:Date())
         } catch {
-            var reading = Parse.claude(auth:auth,usage:"",now:Date())
-            reading.issue = error as? ReadIssue ?? .unavailable
-            return reading
+            var failure = Parse.claude(auth:auth,usage:"",now:Date())
+            failure.issue = error as? ReadIssue ?? .unavailable
+            reading = failure
         }
+        if home == nil {
+            // /usage has no account field. Compare the login lifetime as well
+            // as the identity so a sign-out and return to A invalidates the sample.
+            let current = try claudeAccount(at:nil)
+            guard let id = reading.identity,
+                  Parse.claude(auth:current,usage:"",now:Date()).identity == id,
+                  (auth["loginExpiresAt"] as? String) == (current["loginExpiresAt"] as? String)
+            else { return .failed(.unavailable) }
+        }
+        return reading
     }
 
-    static func antigravity(at home:URL) throws -> Reading {
-        let email = try antigravityAccount(at:home)
+    static func antigravity(at home:URL?) throws -> Reading {
+        guard let email = try antigravityAccount(at:home) else { throw ReadIssue.unidentified }
         let reading: Reading
-        do { reading = try antigravityQuota(at:home) }
+        do { reading = try antigravityQuota(at:home,email:email) }
+        catch ReadIssue.wrongAccount { return .failed(.unavailable) }
         catch { reading = .failed(error as? ReadIssue ?? .unavailable) }
         return reading.identifying(.agy,email:email)
     }
 
     // The official statusLine includes both plan_tier and quota.
     // Its command applies to this process only. No input, prompt or project is sent.
-    private static func antigravityQuota(at home:URL) throws -> Reading {
+    private static func antigravityQuota(at home:URL?,email:String) throws -> Reading {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appending(path:"QuotaBar-" + UUID().uuidString, directoryHint:.isDirectory)
         try fm.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer { try? fm.removeItem(at:folder) }
         let response = folder.appending(path:"quota.json")
         let path = response.path.replacingOccurrences(of:"'",with:"'\\''")
-        let command = "/usr/bin/jq -ce 'select(.quota | type == \"object\" and length > 0) | {plan_tier,quota}' > '\(path)'"
-        let options: Object = ["statusLine":["command":command,"type":"command","enabled":true]]
+        let command = "/usr/bin/jq -ce 'select(.quota | type == \"object\" and length > 0) | if (.email // \"\" | ascii_downcase) == (env.QUOTABAR_EXPECTED_EMAIL | ascii_downcase) then {plan_tier,quota} else {mismatch:true} end' > '\(path)'"
+        // A separate title command would also receive the full status payload.
+        let options: Object = [
+            "title":["enabled":false],
+            "statusLine":["command":command,"type":"command","enabled":true]
+        ]
         let arg = String(decoding:try JSONSerialization.data(withJSONObject:options),as:UTF8.self)
         var master:Int32 = -1, slave:Int32 = -1
         var size = winsize(ws_row:35,ws_col:135,ws_xpixel:0,ws_ypixel:0)
         guard openpty(&master,&slave,nil,nil,&size) == 0 else { throw ReadIssue.unavailable }
         let screen = FileHandle(fileDescriptor:master, closeOnDealloc:true)
         let terminal = FileHandle(fileDescriptor:slave,closeOnDealloc:true)
-        let child = try Child(.agy,args:["--no-server","--settings",arg],home:home,seconds:18,terminal:terminal)
+        let child = try Child(.agy,args:["--no-server","--settings",arg],home:home,seconds:18,terminal:terminal,expectedEmail:email,directory:folder)
         defer { child.stop(); try? screen.close(); try? terminal.close() }
         let deadline = DispatchTime.now() + .seconds(16)
         var latest: Reading?
@@ -248,6 +272,7 @@ enum Clients {
                 _ = Darwin.read(master,&discard,discard.count)
             }
             if let data = try? Data(contentsOf:response), data.last == 10 {
+                if try Parse.object(data)["mismatch"] as? Bool == true { throw ReadIssue.wrongAccount }
                 let sample = try Parse.antigravity(data)
                 if sample.plan != nil && sample.issue == nil { return sample }
                 latest = sample
@@ -259,6 +284,24 @@ enum Clients {
 
     static func load(_ provider: Provider, index: Int, profile:UUID?) -> Reading {
         guard let location = home(provider,index,profile:profile), FileManager.default.fileExists(atPath:location.path) else { return .failed(.signedOut) }
+        return read(provider,at:location)
+    }
+
+    static func loadCurrent(_ provider:Provider) -> Reading {
+        let result = read(provider,at:nil)
+        guard let id = result.identity else {
+            return .failed(result.issue ?? .unidentified)
+        }
+        // Claude already rechecked the session and identity together.
+        if provider == .claude { return result }
+        do {
+            guard try currentIdentity(provider) == id else { return .failed(.unavailable) }
+            return result
+        } catch let issue as ReadIssue { return .failed(issue) }
+        catch { return .failed(.unavailable) }
+    }
+
+    private static func read(_ provider:Provider,at location:URL?) -> Reading {
         do {
             switch provider {
             case .codex: return try codex(at:location)

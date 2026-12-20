@@ -8,8 +8,6 @@ struct MenuSettings: View {
     let blue: Color
 
     @Environment(\.colorScheme) private var scheme
-    @Namespace private var selection
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let rowHeight: CGFloat = 34
     private static let listLimit: CGFloat = 204
@@ -22,33 +20,6 @@ struct MenuSettings: View {
     static func height(for model: Monitor) -> CGFloat {
         let list = model.menuRows.reduce(CGFloat(0)) { $0 + quotaHeight($1) }
         return 322 + modeHeight + min(list,listLimit) + (model.permissionNeeded ? 26 : 0)
-    }
-
-    private func segments<T:Hashable>(_ options:[T],value:Binding<T>,title:KeyPath<T,String>,id:String) -> some View {
-        GlassEffectContainer(spacing:0) {
-            HStack(spacing:0) {
-                ForEach(options,id:\.self) { option in
-                    let selected = value.wrappedValue == option
-                    Button {
-                        withAnimation(reduceMotion ? nil : .snappy(duration:0.22)) {
-                            value.wrappedValue = option
-                        }
-                    } label: {
-                        Text(option[keyPath:title])
-                            .fontWeight(selected ? .semibold : .regular)
-                            .foregroundStyle(selected ? ink : muted)
-                            .frame(maxWidth:.infinity).frame(height:26)
-                            .glassEffect(selected ? .clear.tint(blue.opacity(0.12)).interactive() : .identity,
-                                         in:.rect(cornerRadius:8))
-                            .glassEffectID(selected ? id : nil,in:selection)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-        }
-        .padding(3).background(ink.opacity(0.055),in:.rect(cornerRadius:10))
     }
 
     private var preview: some View {
@@ -124,10 +95,10 @@ struct MenuSettings: View {
             HStack {
                 Text("额度显示").fontWeight(.semibold)
                 Spacer()
-                segments(QuotaMode.allCases,value:$model.preferences.mode,title:\.title,id:"mode")
+                Segments(options:QuotaMode.allCases,value:$model.preferences.mode,title:\.title,ink:ink,muted:muted,blue:blue)
                     .frame(width:170)
             }.frame(height:Self.modeHeight,alignment:.top)
-            segments(MenuPreferences.Style.allCases,value:$model.preferences.style,title:\.title,id:"style")
+            Segments(options:MenuPreferences.Style.allCases,value:$model.preferences.style,title:\.title,ink:ink,muted:muted,blue:blue)
             HStack(spacing:0) {
                 Toggle("显示“" + model.preferences.mode.title + "”",isOn:$model.preferences.showLabel)
                 Spacer()
@@ -168,5 +139,41 @@ struct MenuSettings: View {
             }
             Color.clear.frame(height:22)
         }
+    }
+}
+
+struct Segments<T:Hashable>:View {
+    let options:[T]
+    @Binding var value:T
+    let title:KeyPath<T,String>
+    let ink, muted, blue:Color
+    @Namespace private var selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body:some View {
+        GlassEffectContainer(spacing:0) {
+            HStack(spacing:0) {
+                ForEach(options,id:\.self) { option in
+                    let selected = value == option
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration:0.22)) {
+                            value = option
+                        }
+                    } label: {
+                        Text(option[keyPath:title])
+                            .fontWeight(selected ? .semibold : .regular)
+                            .foregroundStyle(selected ? ink : muted)
+                            .frame(maxWidth:.infinity).frame(height:26)
+                            .glassEffect(selected ? .clear.tint(blue.opacity(0.12)).interactive() : .identity,
+                                         in:.rect(cornerRadius:8))
+                            .glassEffectID(selected ? "active" : nil,in:selection)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(3).background(ink.opacity(0.055),in:.rect(cornerRadius:10))
     }
 }

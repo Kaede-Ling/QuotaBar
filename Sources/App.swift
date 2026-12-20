@@ -61,7 +61,7 @@ import UserNotifications
         let layout = MenuArtwork.layout(entries,model.preferences,at:model.now,forecast:model.menuForecast)
         menuLayout = layout
         let white = b.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        let lifted = shown && !model.showingSettings ? model.selected : nil
+        let lifted = shown && model.guide == nil && !model.showingSettings ? model.selected : nil
         b.image = layout.image(whiteIcons:white,lifted:lifted)
         b.highlight(shown)
         guard shown, let bar = b.window, let screen = bar.screen else { return }
@@ -84,6 +84,10 @@ import UserNotifications
     }
 
     @objc private func toggle() {
+        if model.guide != nil {
+            if popup.isVisible && !popup.isClosing { popup.dismiss() } else { show() }
+            return
+        }
         let event = NSApp.currentEvent
         let settings = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
         var selected = model.selected
