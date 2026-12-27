@@ -113,9 +113,11 @@ import SwiftUI
     private var fetching = Set<Provider>()
 
     var notices: [ResetNotice] {
-        Provider.allCases.flatMap { resets[$0]?.notices(for:$0,at:now) ?? [] }
+        Provider.allCases.compactMap { provider in
+            resets[provider]?.notices(for:provider,at:now).min { $0.displayOrder < $1.displayOrder }
+        }
     }
-    var activeNotices: [ResetNotice] { notices.filter { $0.provider == selected } }
+    var activeNotice: ResetNotice? { notices.first { $0.provider == selected } }
     var menuForecast: MenuForecast? {
         guard preferences.forecast else { return nil }
         return notices.compactMap { $0.forecast(at:now) }.first
@@ -194,7 +196,7 @@ import SwiftUI
             }
             guard fetching.insert(service).inserted else { continue }
             Task {
-                let reply = await ResetClient.fetch(service,etag:cache.tag)
+                let reply = await ResetClient.fetch(service,etag:cache.detailsETag)
                 fetching.remove(service)
                 resets[service,default:ResetCache()].accept(reply,at:Date())
                 persist(service)

@@ -104,6 +104,8 @@ private final class Child {
 }
 
 enum Clients {
+    static let appVersion = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.1"
+
     static func home(_ provider: Provider, _ index: Int, profile:UUID? = nil) -> URL? {
         // Existing managed directories start at 2. Keep the path and preference keys unchanged.
         guard index > 0, index < Int.max else { return nil }
@@ -149,7 +151,7 @@ enum Clients {
     }
 
     private static func initialize(_ client:Child) throws {
-        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.0"]])
+        _ = try client.request(1, "initialize", params:["clientInfo":["name":"quotabar","title":"QuotaBar","version":appVersion]])
         try client.send(["method":"initialized","params":[:]])
     }
 

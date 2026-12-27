@@ -85,7 +85,7 @@ struct PanelView: View {
     private var hasAccounts: Bool { !model.slots.isEmpty }
     private static let hintHeight: CGFloat = 49
     var rowsHeight: CGFloat {
-        let header = CGFloat(model.activeNotices.count) * Self.noticeHeight
+        let header = model.activeNotice == nil ? 0 : Self.noticeHeight
         if missing || !hasAccounts { return header + 134 }
         return header + (hintTarget == nil ? 0 : Self.hintHeight) + model.visibleSlots.map { slot in
             let windows = model.visibleWindows(slot)
@@ -353,7 +353,7 @@ struct PanelView: View {
             }
             .accessibilityHint(Text(item.detail + "。打开 AIHOT 原文"))
             .padding(.top,Self.noticeGap)
-            .help(item.notificationBody(at:model.now) + "。查看 AIHOT 原文")
+            .help(item.detail + "。查看 AIHOT 原文")
     }
 
     private var emptyState: some View {
@@ -375,7 +375,7 @@ struct PanelView: View {
     @ViewBuilder private var rows: some View {
         let widthLabel = widest
         let target = hintTarget
-        ForEach(model.activeNotices) { resetCard($0) }
+        if let item = model.activeNotice { resetCard(item) }
         if missing || !hasAccounts {
             emptyState
         } else {
@@ -443,7 +443,7 @@ struct PanelView: View {
     private var dashboard: some View {
         VStack(spacing:0) {
             tabs
-            Rectangle().fill(model.activeNotices.isEmpty ? line : .clear).frame(height:0.5)
+            Rectangle().fill(model.activeNotice == nil ? line : .clear).frame(height:0.5)
             ZStack(alignment:.top) {
                 Group {
                     if rowsHeight > 510 {

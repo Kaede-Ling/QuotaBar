@@ -31,10 +31,18 @@ struct ResetFeed: Codable, Sendable {
 
 struct ResetEvent: Codable, Identifiable, Sendable {
     struct Presentation: Codable, Sendable {
+        struct Receipt: Codable, Sendable {
+            let day: String?
+            let verifiedAt: Date?
+        }
         let status: String
         let scopeLabel: String?
         let audienceZh: String?
         let scopeKnown: Bool?
+        let expired: Bool?
+        let reportedAt: Date?
+        let startedAt: Date?
+        let receipt: Receipt?
     }
     struct Span: Codable, Sendable {
         let from: Date?
@@ -48,29 +56,50 @@ struct ResetEvent: Codable, Identifiable, Sendable {
     let confirmationBasis: String?
     let schedule: Span?
     let estimate: Span?
-    let updatedAt: Date?
+    let occurredOn: String?
     let confirmedAt: Date?
     let createdAt: Date?
 
     enum Phase: String {
         case announced, window, progress, receipt, confirmed, unverified
     }
+    var start: Date? { estimate?.from ?? schedule?.from }
+    var end: Date? { estimate?.through ?? schedule?.through }
+    var progressAt: Date? { presentation?.reportedAt ?? presentation?.startedAt }
+    var confirmationDate: Date? {
+        // AIHOT can edit months of history at once. updatedAt is not an event time.
+        if let confirmedAt { return confirmedAt }
+        let receipt = presentation?.receipt
+        if let day = occurredOn ?? receipt?.day,
+           let midnight = try? Date(day + "T00:00:00+08:00",strategy:.iso8601) {
+            // A Beijing calendar day can be verified retrospectively.
+            if let stamp = receipt?.verifiedAt, (0..<86400).contains(stamp.timeIntervalSince(midnight)) { return stamp }
+            return midnight
+        }
+        return receipt?.verifiedAt ?? createdAt
+    }
+
     func phase(at now:Date) -> Phase? {
         guard type == "direct_reset" || type == "reset_credit" else { return nil }
+        func recent(_ stamp:Date?) -> Bool {
+            guard let stamp else { return false }
+            return (0...86400).contains(now.timeIntervalSince(stamp))
+        }
         let state = presentation?.status ?? status
         if state == "confirmed" {
-            guard let date = confirmedAt ?? updatedAt ?? createdAt,
-                  (0...86400).contains(now.timeIntervalSince(date)) else { return nil }
+            guard recent(confirmationDate) else { return nil }
             return confirmationBasis == "receipt_review" ? .receipt : .confirmed
         }
-        if state == "likely_completed" { return nil }
-        if state == "in_progress" { return .progress }
-        let end = estimate?.through ?? schedule?.through
-        if state == "expired_unconfirmed" || (end.map { $0 < now } ?? false) {
-            guard let stamp = end ?? updatedAt, now.timeIntervalSince(stamp) <= 6 * 3600 else { return nil }
+        let unverified = state == "expired_unconfirmed" || state == "likely_completed"
+        guard state == "announced" || state == "in_progress" || unverified else { return nil }
+        // Polling may cross a deadline. Date actual progress by its report, not the estimate.
+        if state == "in_progress" && recent(progressAt) { return .progress }
+        if unverified || presentation?.expired == true || (end.map { $0 < now } ?? false) {
+            guard let end, (0...6 * 3600).contains(now.timeIntervalSince(end)) else { return nil }
             return .unverified
         }
-        guard state == "announced" else { return nil }
+        if state == "in_progress" { return end != nil || recent(createdAt) ? .progress : nil }
+        guard end != nil || (start.map { $0 > now } ?? false) || recent(start ?? createdAt) else { return nil }
         if let start = estimate?.from, let end, start <= now && now <= end { return .window }
         return .announced
     }
@@ -141,6 +170,16 @@ struct ResetNotice: Identifiable, Sendable {
     var id: String { provider.tool + "." + event.id + "." + phase.rawValue }
     var title: String { event.title(phase) }
     var detail: String { (delayed ? "数据可能延迟 · " : "") + event.audience }
+    // Show current activity first, then the nearest forecast, then recent results.
+    var displayOrder: (Int,TimeInterval,String) {
+        switch phase {
+        case .progress: (0,-(event.progressAt ?? event.start ?? event.createdAt ?? .distantPast).timeIntervalSinceReferenceDate,id)
+        case .window: (1,-(event.start ?? .distantPast).timeIntervalSinceReferenceDate,id)
+        case .announced: (2,(event.start ?? event.end ?? .distantFuture).timeIntervalSinceReferenceDate,id)
+        case .confirmed,.receipt: (3,-(event.confirmationDate ?? .distantPast).timeIntervalSinceReferenceDate,id)
+        case .unverified: (4,-(event.end ?? event.createdAt ?? .distantPast).timeIntervalSinceReferenceDate,id)
+        }
+    }
     func forecast(at now:Date) -> MenuForecast? {
         guard phase == .announced || phase == .window || phase == .progress else { return nil }
         let name = provider == .agy ? "AG" : provider.resetName
@@ -164,7 +203,9 @@ struct ResetNotice: Identifiable, Sendable {
 
 struct ResetCache: Codable, Sendable {
     var feed: ResetFeed?
-    var tag: String?
+    // The 1.3.0 "tag" validated a snapshot without progress and receipt dates.
+    // Keep the polling schedule and delivered IDs, but fetch full details once.
+    var detailsETag: String?
     var next = Date.distantPast
     var failures = 0
     var delivered: Set<String> = []
@@ -173,7 +214,7 @@ struct ResetCache: Codable, Sendable {
         switch result {
         case let .updated(value,etag):
             feed = value
-            tag = etag
+            detailsETag = etag
             failures = 0
             next = now.addingTimeInterval(600)
         case .unchanged:
@@ -228,7 +269,7 @@ enum ResetClient {
         defer { client.finishTasksAndInvalidate() }
         var request = URLRequest(url:provider.resetAPI,timeoutInterval:18)
         request.setValue("gzip",forHTTPHeaderField:"Accept-Encoding")
-        request.setValue("QuotaBar/1.1",forHTTPHeaderField:"User-Agent")
+        request.setValue("QuotaBar/" + Clients.appVersion,forHTTPHeaderField:"User-Agent")
         request.setValue(etag,forHTTPHeaderField:"If-None-Match")
         do {
             let (data,response) = try await client.data(for:request)
